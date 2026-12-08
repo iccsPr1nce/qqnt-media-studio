@@ -1,5 +1,8 @@
 # QQNT Media Studio (`qq-nt-chat-media-cleanup`)
 
+## QQ的存储空间管理就是一坨大份，于是有了这个项目
+**TLDR：如果你懒得看，可以直接把GitHub链接甩给你的agent，我相信它会安排的**
+
 面向 Windows 版 **QQ NT** 的本地聊天媒体可视化空间分析与安全清理工具（提供 **本地 Web 控制台** 与 **命令行 CLI**）。
 支持按 **群聊 / 好友 / 月份 / 孤儿文件** 精确查看媒体占用与预览图/视频/动图/语音，并只删除选定的本地媒体缓存，**绝不修改或删除聊天文字数据库**。
 
@@ -7,12 +10,16 @@
 
 > ⚠️ **使用范围与声明**
 >
-> - 本项目仅用于统计和清理**你本人电脑上**的 QQ 本地媒体缓存，不涉及登录、云端数据或他人账号。
-> - 按群/好友归属对齐需要先解密本地数据库。**本项目不提供、也不分发密钥提取工具或任何 QQ 二进制文件**；如需了解，请阅读 [docs/decryption.md](docs/decryption.md) 并自行评估风险。
+> - 本项目仅用于统计和清理**你本人电脑上**的 QQ 本地媒体**缓存**，不涉及登录、云端数据或他人账号。
+> - 按群/好友归属对齐需要先解密本地数据库。**本项目不提供、也不分发密钥提取工具或任何 QQ 二进制文件**；如需了解，请阅读 [docs/decryption.md](docs/decryption.md) 并自行评估风险（叠甲，你懂的）。
 > - 不解密数据库也可以直接使用**「按月浏览」**模式预览和清理本地媒体目录。
 > - 因使用本工具导致的任何数据丢失或账号风险由使用者自行承担，**删除前请务必查看 Dry-Run 预览清单**。
 
 ---
+
+## Web 控制台预览
+
+![QQNT Media Studio Web 控制台预览](docs/webui-preview.png)
 
 ## 核心功能
 
@@ -45,7 +52,6 @@
 ---
 
 ## 一键安装与启动（Windows）
-### 如果你懒得看，可以直接把GitHub链接甩给你的agent，我相信它会安排的
 
 ### 方式一：便携版单文件 EXE（最省事，免装 Python，双击即用）
 1. 前往本仓库 [Releases 页面](https://github.com/ICT-Pr1nce/qqnt-media-studio/releases/latest) 下载 **`QQNT-Media-Studio.exe`**（单文件约 17 MB，无需安装 Python）。
@@ -143,6 +149,7 @@ web/
 docs/
   decryption.md          # 数据库解密原理与风险说明
   local-runner.md        # 命令行与本地运行指南
+  webui-preview.png      # Web 控制台脱敏预览图
 ```
 
 ## License
