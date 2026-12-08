@@ -45,9 +45,10 @@
 ### 方式一：便携版单文件 EXE（最省事，免装 Python，双击即用）
 1. 前往本仓库 [Releases 页面](https://github.com/ICT-Pr1nce/qqnt-media-studio/releases/latest) 下载 **`QQNT-Media-Studio.exe`**（单文件约 17 MB，无需安装 Python）。
 2. 将它放到任意普通目录（例如 `D:\QQMediaStudio\QQNT-Media-Studio.exe`，避免放在 `%TEMP%` 等短路径下），**直接双击运行**：
-   - 自动扫描并定位本机 `Tencent Files\<QQ号>\nt_qq` 目录（多账号时会提示输入序号选择，配置保存在同目录 `local.config.json` 中）；
+   - 自动扫描并定位本机 `Tencent Files\<QQ号>\nt_qq` 目录（多账号时会提示输入序号选择）；
+   - 配置、解密快照与 `sqlcipher.exe` **自动持久化保存到用户目录 `%LOCALAPPDATA%\QQNT-Media-Studio\`**（按 QQ 账号分目录存放，绝不污染 QQ 原目录；以后升级新版 EXE 或换目录启动都会自动复用，**无需重复下载 `sqlcipher.exe` 或重新解密**）；
    - 自动打开浏览器进入 `http://127.0.0.1:8765`；
-   - 默认立即可用 **「按月浏览」** 查看和清理本地全部图片/动图/视频/语音；首次在界面点击 **「解锁按群 / 好友分析」** 时，会自动从 MSYS2 下载 `sqlcipher.exe` 到同目录 `sqlcipher\` 下。
+   - 默认立即可用 **「按月浏览」** 查看和清理本地全部图片/动图/视频/语音；首次在界面点击 **「解锁按群 / 好友分析」** 时，会先自动检测本机已有 `sqlcipher.exe`，未检测到才从 MSYS2 自动下载一次到持久化目录。
 
 ### 方式二：源码双击一键启动（需 Python 3.9+）
 1. 下载或克隆本仓库到本地普通路径（如 `D:\tools\qqnt-media-studio`）。

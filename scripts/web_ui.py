@@ -1579,8 +1579,9 @@ class MediaState:
                             self.analyze_job["logs"].append(f"已检测到本机 SQLCipher CLI：{self.sqlcipher}")
                 if not self.sqlcipher.is_file():
                     dest_dir = self.sqlcipher.parent.parent if self.sqlcipher.parent.name.lower() == "bin" else self.sqlcipher.parent
+                    dest_dir.mkdir(parents=True, exist_ok=True)
                     with self.lock:
-                        self.analyze_job["logs"].append(f"本机未检测到 sqlcipher.exe，正在从 MSYS2 自动下载到 {dest_dir} ...")
+                        self.analyze_job["logs"].append(f"本机未检测到 sqlcipher.exe，正在从 MSYS2 自动下载到持久化目录 {dest_dir} ...")
                     fproc = subprocess.Popen(
                         _fetch_sqlcipher_cmd(dest_dir),
                         stdout=subprocess.PIPE,
@@ -3605,15 +3606,34 @@ def _discover_ntqq_dirs() -> list[Path]:
     return found
 
 
+def _user_app_data_dir() -> Path:
+    """Persistent per-user data directory shared across all EXE versions and launch locations."""
+    if os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA")
+        root = Path(base) if base else (Path.home() / "AppData" / "Local")
+        return root / "QQNT-Media-Studio"
+    return Path.home() / ".qqnt-media-studio"
+
+
+def _account_work_key(ntqq: Path) -> str:
+    raw = ntqq.resolve().parent.name or "default"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    return safe or "default"
+
+
 def _discover_sqlcipher(preferred: Path | None = None) -> Path | None:
     """Locate an existing sqlcipher.exe on the machine before falling back to auto-download."""
+    user_data = _user_app_data_dir()
     candidates: list[Path] = []
     if preferred is not None:
         candidates.append(preferred)
     candidates.extend([
+        user_data / "sqlcipher" / "bin" / "sqlcipher.exe",
+        user_data / "sqlcipher" / "sqlcipher.exe",
         APP_DIR / "sqlcipher" / "bin" / "sqlcipher.exe",
         APP_DIR / "sqlcipher.exe",
         APP_DIR.parent / "sqlcipher" / "bin" / "sqlcipher.exe",
+        APP_DIR.parent.parent / "sqlcipher" / "bin" / "sqlcipher.exe",
     ])
     for name in ("sqlcipher", "sqlcipher.exe"):
         found = shutil.which(name)
@@ -3641,27 +3661,30 @@ def _discover_sqlcipher(preferred: Path | None = None) -> Path | None:
 
 
 def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
-    cfg_path = APP_DIR / "local.config.json"
-    if not cfg_path.is_file() and APP_DIR.name.lower() == "dist" and (APP_DIR.parent / "local.config.json").is_file():
-        cfg_path = APP_DIR.parent / "local.config.json"
-    cfg: dict = {}
-    if cfg_path.is_file():
-        try:
-            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-        except Exception:
-            cfg = {}
+    user_data = _user_app_data_dir()
+    cfg_candidates: list[Path] = [APP_DIR / "local.config.json"]
+    app_parts_lower = {p.lower() for p in APP_DIR.parts[-2:]}
+    if "dist" in app_parts_lower or "build" in app_parts_lower:
+        cfg_candidates.append(APP_DIR.parent / "local.config.json")
+        cfg_candidates.append(APP_DIR.parent.parent / "local.config.json")
+    cfg_candidates.append(user_data / "config.json")
 
-    work: Path = args.work or (Path(cfg["work"]) if cfg.get("work") else APP_DIR / "work")
-    if args.sqlcipher is not None:
-        sqlcipher: Path = args.sqlcipher
-    else:
-        cfg_sc = Path(cfg["sqlcipher"]) if cfg.get("sqlcipher") else None
-        detected_sc = _discover_sqlcipher(cfg_sc)
-        sqlcipher = detected_sc if detected_sc is not None else (APP_DIR / "sqlcipher" / "bin" / "sqlcipher.exe")
+    cfg_path: Path | None = None
+    cfg: dict = {}
+    for cand in cfg_candidates:
+        if cand.is_file():
+            try:
+                cfg = json.loads(cand.read_text(encoding="utf-8-sig"))
+                cfg_path = cand
+                break
+            except Exception:
+                cfg = {}
+
     ntqq: Path | None = args.ntqq
     if ntqq is None and cfg.get("ntqq") and Path(cfg["ntqq"]).is_dir():
         ntqq = Path(cfg["ntqq"])
 
+    discovered_fresh = False
     if ntqq is None:
         cands = _discover_ntqq_dirs()
         if len(cands) == 1:
@@ -3681,20 +3704,40 @@ def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
             if not raw:
                 raise SystemExit("未输入 QQNT 数据目录，已退出。")
             ntqq = Path(raw)
+        discovered_fresh = True
 
-        if not (ntqq / "nt_data").is_dir():
-            raise SystemExit(f"目录无效（未找到 nt_data 子目录）: {ntqq}")
+    if not (ntqq / "nt_data").is_dir():
+        raise SystemExit(f"目录无效（未找到 nt_data 子目录）: {ntqq}")
+    ntqq = ntqq.resolve()
+
+    if args.work is not None:
+        work = args.work
+    elif cfg.get("work"):
+        work = Path(cfg["work"])
+    elif (APP_DIR / "work" / "snapshot.json").is_file():
+        work = APP_DIR / "work"
+    else:
+        work = user_data / "work" / _account_work_key(ntqq)
+
+    if args.sqlcipher is not None:
+        sqlcipher = args.sqlcipher
+    else:
+        cfg_sc = Path(cfg["sqlcipher"]) if cfg.get("sqlcipher") else None
+        detected_sc = _discover_sqlcipher(cfg_sc)
+        sqlcipher = detected_sc if detected_sc is not None else (user_data / "sqlcipher" / "bin" / "sqlcipher.exe")
+
+    if discovered_fresh and cfg_path is None:
         try:
-            cfg_path.write_text(
-                json.dumps({"ntqq": str(ntqq.resolve()), "work": str(work.resolve())}, ensure_ascii=False, indent=2),
+            save_cfg = user_data / "config.json"
+            save_cfg.parent.mkdir(parents=True, exist_ok=True)
+            save_cfg.write_text(
+                json.dumps({"ntqq": str(ntqq), "work": str(work.resolve())}, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except OSError:
             pass
 
-    if not (ntqq / "nt_data").is_dir():
-        raise SystemExit(f"目录无效（未找到 nt_data 子目录）: {ntqq}")
-    return ntqq.resolve(), work.resolve(), sqlcipher.resolve()
+    return ntqq, work.resolve(), sqlcipher.resolve()
 
 
 def main():
