@@ -3065,13 +3065,19 @@
   }
 
   function openModal(id) { document.getElementById(id).classList.remove("hidden"); }
-  function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
+  function closeModal(id) {
+    if (id === "workSetupModal") {
+      closeWorkSetup();
+      return;
+    }
+    document.getElementById(id).classList.add("hidden");
+  }
 
   function switchTab(tab) {
     state.tab = tab;
     document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
     updateSelectionDock();
-    loadSidebar();
+    return loadSidebar();
   }
 
   async function runAnalyze() {
@@ -3691,6 +3697,8 @@
   document.getElementById("settingsBtn").addEventListener("click", () => {
     syncSettingsForm();
     openModal("settingsModal");
+    renderWorkInfo(null);
+    refreshWorkInfo();
   });
   ["settingVideoMode", "settingVideoMaxMB", "settingLightboxVideo", "settingGifMode", "settingGifMaxMB", "settingAudioAutoplay"].forEach((id) => {
     document.getElementById(id).addEventListener("change", applySettingsChange);
@@ -4073,13 +4081,219 @@
     openModal("guideModal");
   });
   document.getElementById("fvtDismissBtn")?.addEventListener("click", dismissFirstVisitTip);
-  try {
-    if (!localStorage.getItem(TOUR_KEY)) {
-      setTimeout(() => {
-        document.getElementById("firstVisitTip")?.classList.remove("hidden");
-      }, 650);
+  const workEl = (id) => document.getElementById(id);
+  const workSetup = workEl("workSetupModal");
+  const workForm = workEl("workSetupForm");
+  let workInfo = null;
+  let workBusy = false;
+  let workInfoRequest = 0;
+  let returnToWorkSettings = false;
+  let workSetupInitialized = false;
+
+  function showFirstVisitTip() {
+    if (!workSetupInitialized || !workSetup.classList.contains("hidden")) return;
+    try {
+      if (!localStorage.getItem(TOUR_KEY)) workEl("firstVisitTip").classList.remove("hidden");
+    } catch {}
+  }
+
+  function renderWorkInfo(info) {
+    workInfo = info;
+    const snapshotAndCache = (info?.snapshot_bytes || 0) + (info?.plan_cache_bytes || 0);
+    workEl("workSettingsPath").textContent = info?.work || "正在读取工作目录…";
+    workEl("workTotalBytes").textContent = info ? fmtBytes(info.current_work_bytes) : "—";
+    workEl("workActiveBytes").textContent = info ? fmtBytes(info.active_snapshot_bytes) : "—";
+    workEl("workSnapshotBytes").textContent = info ? `${fmtBytes(info.snapshot_bytes)} · ${info.snapshot_dirs_count} 份` : "—";
+    workEl("workAuditBytes").textContent = info ? fmtBytes(info.audit_logs_bytes) : "—";
+    workEl("changeWorkDirBtn").disabled = !info || workBusy;
+    workEl("openWorkDirBtn").disabled = !info || workBusy;
+    workEl("cleanStaleWorkBtn").classList.toggle("hidden", !info?.stale_snapshot_count);
+    workEl("cleanStaleWorkBtn").textContent = `清理过期旧快照（${fmtBytes(info?.stale_snapshot_bytes)}）`;
+    workEl("cleanStaleWorkBtn").disabled = workBusy;
+    workEl("cleanSnapshotWorkBtn").textContent = `一键清理明文快照（${fmtBytes(snapshotAndCache)}）`;
+    workEl("cleanSnapshotWorkBtn").disabled = workBusy || snapshotAndCache === 0;
+    workEl("cleanAllWorkBtn").disabled = !info || workBusy;
+    workEl("workSaveBtn").disabled = workBusy;
+    workEl("workUseDefaultBtn").disabled = workBusy;
+  }
+
+  async function refreshWorkInfo() {
+    const request = ++workInfoRequest;
+    try {
+      const info = await apiGet("/api/work-info");
+      if (request === workInfoRequest) renderWorkInfo(info);
+      return info;
+    } catch (err) {
+      if (request === workInfoRequest) {
+        workEl("workSettingsPath").textContent = "无法读取工作目录";
+        showToast(`读取工作目录失败：${err.message}`);
+      }
+      return null;
     }
-  } catch {}
+  }
+
+  function normalizedWorkPath(path) {
+    return path.trim().replace(/^(["'])(.*)\1$/, "$2").replace(/\//g, "\\").replace(/\\+$/, "").toLowerCase();
+  }
+
+  function workTarget() {
+    const choice = workForm.elements.workLocation.value;
+    return choice === "custom" ? workEl("workCustomPath").value.trim() : workInfo[choice];
+  }
+
+  function canMigrate(path) {
+    return workInfo.current_work_bytes > 0 && Boolean(path)
+      && normalizedWorkPath(path) !== normalizedWorkPath(workInfo.work);
+  }
+
+  function updateWorkChoice() {
+    workEl("workMigrateRow").classList.toggle("hidden", !canMigrate(workTarget()));
+  }
+
+  function openWorkSetup(fromSettings = false) {
+    if (!workInfo || workBusy) return;
+    const info = workInfo;
+    returnToWorkSettings = fromSettings;
+    if (fromSettings) closeModal("settingsModal");
+    workEl("firstVisitTip").classList.add("hidden");
+    workEl("workForecast").innerHTML = `<strong>预计占用 GB 级空间</strong>（视本地聊天数据库体积而定）。明文快照仅在解锁「按群 / 好友分析」时生成；不解锁时仅占几十 KB，用完可随时在设置中一键清理。`;
+    workEl("workDefaultPath").textContent = info.default_user_work;
+    workEl("workExePath").textContent = info.exe_dir_work;
+    workEl("workDefaultFree").textContent = `磁盘可用 ${fmtBytes(info.free_bytes_default)}`;
+    workEl("workExeFree").textContent = `磁盘可用 ${fmtBytes(info.free_bytes_exe)}`;
+    workForm.elements.workLocation.value = info.is_default_user || !fromSettings ? "default_user_work"
+      : info.is_exe_dir ? "exe_dir_work" : "custom";
+    workEl("workCustomPath").value = !info.is_default_user && !info.is_exe_dir ? info.work : "";
+    workEl("workMigrate").checked = true;
+    updateWorkChoice();
+    openModal("workSetupModal");
+    workForm.querySelector('input[name="workLocation"]:checked').focus();
+  }
+
+  function closeWorkSetup() {
+    if (workBusy || workSetup.classList.contains("hidden")) return;
+    workSetup.classList.add("hidden");
+    if (returnToWorkSettings) {
+      openModal("settingsModal");
+      refreshWorkInfo();
+      workEl("changeWorkDirBtn").focus();
+    } else {
+      workEl("settingsBtn").focus();
+    }
+    returnToWorkSettings = false;
+    showFirstVisitTip();
+  }
+
+  async function refreshAfterWorkChange() {
+    const ov = await apiGet("/api/overview");
+    state.monthChatsCache.clear();
+    state.chatMonthsCache.clear();
+    renderOverview(ov);
+    if (!ov.chat_ready) {
+      for (const [key, item] of state.planItems) {
+        if (["chat", "month_chat", "orphans"].includes(item.payload.type)) state.planItems.delete(key);
+      }
+      state.selectedChats.clear();
+      state.viewedChats.clear();
+      state.viewedChatMonths.clear();
+      state.selectedMonthChats.clear();
+      if (!["disk", "multi_months", "legacy_unmatched"].includes(state.activeView?.kind)) {
+        state.activeView = null;
+      }
+      if (["groups", "friends", "orphans"].includes(state.tab)) {
+        await switchTab("months");
+        return;
+      }
+    }
+    await loadSidebar();
+    if (state.activeView) await loadGallery(false);
+  }
+
+  async function runWorkAction(action, onSuccess) {
+    if (workBusy) return;
+    workBusy = true;
+    ++workInfoRequest;
+    renderWorkInfo(workInfo);
+    try {
+      const result = await action();
+      if (result.work_info) {
+        renderWorkInfo(result.work_info);
+        state.workPath = result.work_info.work;
+        workEl("workPathLabel").textContent = state.workPath;
+      }
+      await onSuccess(result);
+    } catch (err) {
+      showToast(`工作目录操作失败：${err.message}`);
+    } finally {
+      workBusy = false;
+      renderWorkInfo(workInfo);
+    }
+  }
+
+  async function reloadWorkOverview() {
+    try {
+      await refreshAfterWorkChange();
+      return "";
+    } catch (err) {
+      return ` · 界面刷新失败：${err.message}`;
+    }
+  }
+
+  function saveWorkLocation(path) {
+    if (!path) {
+      showToast("请输入工作目录的绝对路径");
+      workEl("workCustomPath").focus();
+      return;
+    }
+    const migrate = canMigrate(path) && workEl("workMigrate").checked;
+    runWorkAction(() => apiPost("/api/work-dir", { path, migrate }), async (res) => {
+      const refreshError = res.changed ? await reloadWorkOverview() : "";
+      const migrated = res.migrated_bytes ? ` · 已迁移 ${fmtBytes(res.migrated_bytes)}` : "";
+      const residual = res.failed_items?.length ? ` · 原目录有 ${res.failed_items.length} 项未能移除` : "";
+      workBusy = false;
+      closeWorkSetup();
+      if (workEl("settingsModal").classList.contains("hidden")) refreshWorkInfo();
+      showToast(`工作目录已保存${migrated}${residual}${refreshError}`);
+    });
+  }
+
+  function cleanWork(mode) {
+    if (mode === "snapshots" && !window.confirm("清理明文快照及计划缓存？审计日志会保留。")) return;
+    if (mode === "all" && !window.confirm("清理全部快照、计划缓存和审计日志？此操作无法撤销。")) return;
+    runWorkAction(() => apiPost("/api/work-clean", { mode }), async (res) => {
+      const refreshError = mode !== "stale_only" ? await reloadWorkOverview() : "";
+      await refreshWorkInfo();
+      const residual = res.failed_items?.length ? ` · ${res.failed_items.length} 项未能清理` : "";
+      showToast(`已释放 ${fmtBytes(res.freed_bytes)}${residual}${refreshError}`);
+    });
+  }
+
+  workEl("changeWorkDirBtn").addEventListener("click", () => openWorkSetup(true));
+  workEl("openWorkDirBtn").addEventListener("click", () => {
+    runWorkAction(() => apiPost("/api/open-work-dir"), () => {});
+  });
+  workEl("cleanStaleWorkBtn").addEventListener("click", () => cleanWork("stale_only"));
+  workEl("cleanSnapshotWorkBtn").addEventListener("click", () => cleanWork("snapshots"));
+  workEl("cleanAllWorkBtn").addEventListener("click", () => cleanWork("all"));
+  workForm.addEventListener("change", updateWorkChoice);
+  workEl("workCustomPath").addEventListener("focus", () => {
+    workEl("workCustomRadio").checked = true;
+    updateWorkChoice();
+  });
+  workEl("workCustomPath").addEventListener("input", updateWorkChoice);
+  workEl("workUseDefaultBtn").addEventListener("click", () => saveWorkLocation(workInfo.default_user_work));
+  workForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    saveWorkLocation(workTarget());
+  });
+
+  refreshWorkInfo().then((info) => {
+    workSetupInitialized = true;
+    info = workInfo || info;
+    if (!workInfo && info) renderWorkInfo(info);
+    if (info?.work_configured === false) openWorkSetup(!workEl("settingsModal").classList.contains("hidden"));
+    else showFirstVisitTip();
+  });
 
   document.getElementById("openAnalyzeBtn").addEventListener("click", () => openModal("analyzeModal"));
   document.getElementById("startAnalyzeBtn").addEventListener("click", runAnalyze);
@@ -4148,6 +4362,11 @@
   });
 
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !workSetup.classList.contains("hidden")) {
+      e.preventDefault();
+      closeWorkSetup();
+      return;
+    }
     if (state.lightboxIndex >= 0) {
       if (e.key === "Escape") closeLightbox();
       else if (e.key === "ArrowLeft") openLightbox(state.lightboxIndex - 1);

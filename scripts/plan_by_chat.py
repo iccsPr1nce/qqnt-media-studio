@@ -192,7 +192,8 @@ def capture(args):
     if len(key) != 16 or "\x00" in key:
         raise ValueError("Expected a 16-character database passphrase on standard input.")
     before = sources(args.ntqq)
-    stage = Path(tempfile.mkdtemp(prefix="snapshot-", dir=args.work))
+    previous = list(args.work.glob("snapshot-*"))
+    stage = Path(tempfile.mkdtemp(prefix=".snapshot-export-", dir=args.work))
     skipped_groups = []
     try:
         for name in DATABASES:
@@ -203,14 +204,30 @@ def capture(args):
         require_qq_closed()
         if sources(args.ntqq) != before:
             raise ValueError("QQ databases changed during export. Repeat with QQ closed.")
+        published = stage.with_name(stage.name.replace(".snapshot-export-", "snapshot-", 1))
+        stage.rename(published)
+        stage = published
         snapshots = {"directory": stage.name, "ntqq": str(args.ntqq), "sources": before,
                      "skipped_groups": skipped_groups,
                      "plaintext": {name: file_version((stage / f"{name}.plain.db").stat())
                                    for name in DATABASES}}
         write_atomic(args.work / "snapshot.json", json.dumps(snapshots).encode("utf-8"))
     except BaseException:
-        shutil.rmtree(stage)
+        shutil.rmtree(stage, ignore_errors=True)
         raise
+
+    # Prune only folders already present before this export began.
+    pruned = 0
+    for old_dir in previous:
+        try:
+            info = old_dir.lstat()
+            if old_dir != stage and stat.S_ISDIR(info.st_mode) and not is_reparse(info):
+                shutil.rmtree(old_dir)
+                pruned += 1
+        except OSError:
+            pass
+    if pruned:
+        print(f"Cleaned {pruned} obsolete snapshot folder(s).", flush=True)
     print(f"Plaintext databases: {stage}")
 
 

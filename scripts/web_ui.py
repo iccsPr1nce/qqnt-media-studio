@@ -14,6 +14,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -258,6 +259,71 @@ def classify_media_file(nt_data: Path, path: Path) -> dict:
         "media_kind": media_kind,
         "ext": ext,
     }
+
+
+WORK_PLAN_FILES = ("cleanup-plan.csv", "cleanup-plan.json", "groups.json", "friends.json", "snapshot.json")
+WORK_AUDIT_FILES = ("dedup-hardlink.csv", "deleted.csv")
+
+
+def _dir_walk_sum(target: Path) -> tuple[int, int]:
+    try:
+        st0 = target.lstat()
+    except OSError:
+        return 0, 0
+    if is_reparse(st0):
+        return 0, 0
+    if stat.S_ISREG(st0.st_mode):
+        return st0.st_size, 1
+    if not stat.S_ISDIR(st0.st_mode):
+        return 0, 0
+    tot_b = 0
+    tot_f = 0
+    stack = [str(target)]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_reparse(st):
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append(entry.path)
+                    elif stat.S_ISREG(st.st_mode):
+                        tot_b += st.st_size
+                        tot_f += 1
+        except OSError:
+            continue
+    return tot_b, tot_f
+
+
+def _work_entries(work: Path):
+    if not work.is_dir():
+        return
+    with os.scandir(work) as entries:
+        for entry in entries:
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if not is_reparse(info):
+                yield Path(entry.path), info
+
+
+def _snapshot_name(work: Path) -> str:
+    try:
+        manifest = work / "snapshot.json"
+        if is_reparse(manifest.lstat()):
+            return ""
+        name = json.loads(manifest.read_bytes()).get("directory", "")
+        if isinstance(name, str) and name.lower().startswith("snapshot-") and Path(name).name == name:
+            return os.path.normcase(name)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return ""
 
 
 class MediaState:
@@ -932,15 +998,15 @@ class MediaState:
 
     def ensure_chat_index(self):
         self.ensure_disk_index()
-        snap_info = self.get_snapshot_info()
-        if not snap_info["has_snapshot"]:
-            with self.lock:
-                self.chat_ready = False
-                self.chat_snapshot_dir = None
-            self._set_progress(phase="ready", percent=100.0, has_snapshot=False, stage_label="本地磁盘媒体索引完成")
-            return
-
         with self._chat_build_lock:
+            snap_info = self.get_snapshot_info()
+            if not snap_info["has_snapshot"]:
+                with self.lock:
+                    self.chat_ready = False
+                    self.chat_snapshot_dir = None
+                self._set_progress(phase="ready", percent=100.0, has_snapshot=False, stage_label="本地磁盘媒体索引完成")
+                return
+
             with self.lock:
                 if self.chat_ready and self.chat_snapshot_dir == snap_info["snapshot_dir"]:
                     self._set_progress(phase="ready", percent=100.0, stage_label="索引就绪")
@@ -2857,40 +2923,6 @@ class MediaState:
             hardlink_merged = int(self.disk_summary.get("hardlink_merged_files", 0))
             account_root = self.ntqq.parent
 
-        def _dir_walk_sum(target: Path) -> tuple[int, int]:
-            try:
-                st0 = target.lstat()
-            except OSError:
-                return 0, 0
-            if is_reparse(st0):
-                return 0, 0
-            if stat.S_ISREG(st0.st_mode):
-                return st0.st_size, 1
-            if not stat.S_ISDIR(st0.st_mode):
-                return 0, 0
-            tot_b = 0
-            tot_f = 0
-            stack = [str(target)]
-            while stack:
-                cur = stack.pop()
-                try:
-                    with os.scandir(cur) as it:
-                        for entry in it:
-                            try:
-                                st = entry.stat(follow_symlinks=False)
-                            except OSError:
-                                continue
-                            if is_reparse(st):
-                                continue
-                            if stat.S_ISDIR(st.st_mode):
-                                stack.append(entry.path)
-                            elif stat.S_ISREG(st.st_mode):
-                                tot_b += st.st_size
-                                tot_f += 1
-                except OSError:
-                    continue
-            return tot_b, tot_f
-
         raw_unmanaged: list[tuple[str, Path, int, int, bool]] = []
         explorer_total_bytes = 0
         explorer_total_files = 0
@@ -3034,11 +3066,281 @@ class MediaState:
 
     def _save_user_config(self, cfg: dict):
         cfg_p = _user_app_data_dir() / "config.json"
-        try:
-            cfg_p.parent.mkdir(parents=True, exist_ok=True)
-            cfg_p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-        except OSError:
-            pass
+        cfg_p.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(cfg_p, json.dumps(cfg, ensure_ascii=False, indent=2).encode("utf-8"))
+
+    @staticmethod
+    def _safe_disk_free(path: Path) -> int:
+        cur = path
+        for _ in range(16):
+            try:
+                if cur.exists():
+                    return int(shutil.disk_usage(str(cur)).free)
+            except OSError:
+                pass
+            if cur.parent == cur:
+                break
+            cur = cur.parent
+        return 0
+
+    def _estimate_snapshot_bytes(self) -> int:
+        nt_db = self.ntqq / "nt_db"
+        total = 0
+        for base in ("nt_msg.db", "group_info.db", "profile_info.db"):
+            for suf in ("", "-wal", "-journal"):
+                p = nt_db / f"{base}{suf}"
+                try:
+                    if p.is_file():
+                        total += p.stat().st_size
+                except OSError:
+                    pass
+        # Decrypted SQLite export is typically ~0.85x-1.05x of encrypted db+wal size; provide conservative ~1.0x estimate
+        return total
+
+    def _validate_work_dir(self, cand: Path) -> Path:
+        if not cand.is_absolute():
+            raise ValueError(r"工作目录必须是绝对路径（例如 D:\QQNT-Work）。")
+        resolved = cand.resolve()
+        if resolved == Path(resolved.anchor):
+            raise ValueError("请选择专用子文件夹，不能直接使用磁盘根目录。")
+        acct_root = self.ntqq.parent.resolve()
+        if resolved.is_relative_to(acct_root) or acct_root.is_relative_to(resolved):
+            raise ValueError("工作目录不能位于 QQ 账号数据目录内，也不能包含该目录。")
+        if os.name == "nt":
+            win_dir = Path(os.environ.get("WINDIR", r"C:\Windows")).resolve()
+            if resolved.is_relative_to(win_dir) or win_dir.is_relative_to(resolved):
+                raise ValueError("不能使用 Windows 系统目录。")
+        return resolved
+
+    def get_work_info(self) -> dict:
+        cfg = self._load_user_config()
+        acct_key = _account_work_key(self.ntqq)
+        user_data = _user_app_data_dir()
+        default_user_work = (user_data / "work" / acct_key).resolve()
+        exe_dir_work = (APP_DIR / "work" / acct_key).resolve()
+        cur_work = self.work.resolve()
+        active_snap_name = _snapshot_name(cur_work)
+
+        snapshot_bytes = stale_snapshot_bytes = snapshot_dirs_count = stale_snapshot_count = 0
+        plan_cache_bytes = audit_logs_bytes = current_work_bytes = 0
+        for path, info in _work_entries(cur_work):
+            is_dir = stat.S_ISDIR(info.st_mode)
+            size = _dir_walk_sum(path)[0] if is_dir else info.st_size
+            current_work_bytes += size
+            name = path.name.lower()
+            if is_dir and name.startswith("snapshot-"):
+                snapshot_bytes += size
+                snapshot_dirs_count += 1
+                if os.path.normcase(path.name) != active_snap_name:
+                    stale_snapshot_bytes += size
+                    stale_snapshot_count += 1
+            elif stat.S_ISREG(info.st_mode) and name in WORK_PLAN_FILES:
+                plan_cache_bytes += size
+            elif stat.S_ISREG(info.st_mode) and name in WORK_AUDIT_FILES:
+                audit_logs_bytes += size
+
+        est_snap = self._estimate_snapshot_bytes()
+        work_configured = bool(cfg.get("work_dir_confirmed"))
+
+        return {
+            "work": str(cur_work),
+            "account_name": self.ntqq.parent.name or self.ntqq.name,
+            "work_configured": work_configured,
+            "default_user_work": str(default_user_work),
+            "exe_dir_work": str(exe_dir_work),
+            "is_default_user": cur_work == default_user_work,
+            "is_exe_dir": cur_work == exe_dir_work,
+            "estimated_snapshot_bytes": est_snap,
+            "current_work_bytes": current_work_bytes,
+            "snapshot_bytes": snapshot_bytes,
+            "stale_snapshot_bytes": stale_snapshot_bytes,
+            "active_snapshot_bytes": snapshot_bytes - stale_snapshot_bytes,
+            "snapshot_dirs_count": snapshot_dirs_count,
+            "stale_snapshot_count": stale_snapshot_count,
+            "plan_cache_bytes": plan_cache_bytes,
+            "audit_logs_bytes": audit_logs_bytes,
+            "active_snapshot_dir": active_snap_name,
+            "free_bytes_current": self._safe_disk_free(cur_work),
+            "free_bytes_default": self._safe_disk_free(default_user_work),
+            "free_bytes_exe": self._safe_disk_free(exe_dir_work),
+        }
+
+    def _check_work_idle(self):
+        if self.analyze_job.get("running"):
+            raise ValueError("数据库分析正在运行，请等待完成后再操作工作目录。")
+        if self.dedup_job.get("phase") in ("scanning", "applying"):
+            raise ValueError("无损去重正在运行，请等待完成后再操作工作目录。")
+
+    def set_work_dir(self, path_str: str, migrate: bool = True) -> dict:
+        raw = path_str.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
+            raw = raw[1:-1]
+        with self._disk_build_lock, self._chat_build_lock, self.lock, self._dedup_lock:
+            self._check_work_idle()
+            target = self._validate_work_dir(Path(raw))
+            old_work = self.work.resolve()
+            changed = old_work != target
+            if changed and (target.is_relative_to(old_work) or old_work.is_relative_to(target)):
+                raise ValueError("新旧工作目录不能互相包含。")
+            target.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryFile(dir=target):
+                pass
+
+            cfg = self._load_user_config()
+            accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
+            accounts[str(self.ntqq)] = {"work": str(target)}
+            cfg.update(ntqq=str(self.ntqq), work=str(target), accounts=accounts, work_dir_confirmed=True)
+            cfg.setdefault("sqlcipher", str(self.sqlcipher))
+
+            entries = []
+            if changed and migrate:
+                for src, info in _work_entries(old_work):
+                    name = src.name.lower()
+                    if stat.S_ISDIR(info.st_mode) and name.startswith("snapshot-"):
+                        entries.append((src, True, _dir_walk_sum(src)[0]))
+                    elif stat.S_ISREG(info.st_mode) and name in (*WORK_PLAN_FILES, *WORK_AUDIT_FILES):
+                        entries.append((src, False, info.st_size))
+
+            for src, _, _ in entries:
+                dst = target / src.name
+                if os.path.lexists(dst):
+                    raise ValueError(f"目标目录已存在 {src.name}，请选择其他目录或取消迁移。")
+            if entries and any(name.lower() in WORK_PLAN_FILES or name.lower().startswith("snapshot-")
+                               for name in os.listdir(target)):
+                raise ValueError("目标目录已有快照或计划缓存，请选择其他目录或取消迁移。")
+
+            copied = []
+            try:
+                if entries:
+                    with tempfile.TemporaryDirectory(prefix=".work-migration-", dir=target) as staging:
+                        for src, directory, _ in entries:
+                            staged = Path(staging) / src.name
+                            if directory:
+                                shutil.copytree(src, staged, ignore=lambda folder, names: [
+                                    name for name in names if is_reparse((Path(folder) / name).lstat())
+                                ])
+                            else:
+                                shutil.copy2(src, staged)
+                            dst = target / src.name
+                            if os.path.lexists(dst):
+                                raise ValueError(f"目标目录已存在 {src.name}。")
+                            staged.rename(dst)
+                            copied.append((dst, directory))
+
+                if _snapshot_name(old_work) and (target / "snapshot.json").is_file() and entries:
+                    try:
+                        folder, manifest = snapshot(argparse.Namespace(ntqq=self.ntqq, work=old_work))
+                    except (OSError, ValueError, KeyError):
+                        pass
+                    else:
+                        new_folder = target / folder.name
+                        updated = {**manifest, "plaintext": {
+                            name: file_version((new_folder / f"{name}.plain.db").stat())
+                            for name in plan_by_chat.DATABASES
+                        }}
+                        write_atomic(target / "snapshot.json", json.dumps(updated).encode("utf-8"))
+                        permit_path = target / "cleanup-plan.json"
+                        if permit_path.is_file():
+                            try:
+                                permit = json.loads(permit_path.read_bytes())
+                            except ValueError:
+                                permit = None
+                            if isinstance(permit, dict) and permit.get("snapshot") == manifest:
+                                permit["snapshot"] = updated
+                                write_atomic(permit_path, json.dumps(permit).encode("utf-8"))
+                self._save_user_config(cfg)
+            except BaseException:
+                for dst, directory in reversed(copied):
+                    if directory:
+                        shutil.rmtree(dst, ignore_errors=True)
+                    else:
+                        dst.unlink(missing_ok=True)
+                raise
+
+            failed_items = []
+            for src, directory, _ in entries:
+                try:
+                    shutil.rmtree(src) if directory else src.unlink()
+                except OSError:
+                    failed_items.append(src.name)
+
+            if changed:
+                self.work = target
+                self.invalidate()
+                self.dedup_plan = None
+                self.dedup_job.update({"phase": "idle", "percent": 0.0, "summary": None,
+                                       "sample_groups": [], "plan_digest": "", "result": None, "error": None})
+
+            return {
+                "ok": True,
+                "changed": changed,
+                "migrated_bytes": sum(size for _, _, size in entries),
+                "failed_items": failed_items,
+                "work_info": self.get_work_info(),
+            }
+
+    def clean_work_dir(self, mode: str = "snapshots") -> dict:
+        if mode not in ("stale_only", "snapshots", "all"):
+            raise ValueError("无效的清理模式。")
+
+        with self._disk_build_lock, self._chat_build_lock, self.lock, self._dedup_lock:
+            self._check_work_idle()
+            cur_work = self._validate_work_dir(self.work)
+            active_snap_name = _snapshot_name(cur_work)
+            candidates = []
+            for path, info in _work_entries(cur_work):
+                name = path.name.lower()
+                if stat.S_ISDIR(info.st_mode) and name.startswith("snapshot-"):
+                    if mode != "stale_only" or os.path.normcase(path.name) != active_snap_name:
+                        candidates.append((path, True, _dir_walk_sum(path)[0]))
+                elif stat.S_ISREG(info.st_mode) and mode != "stale_only":
+                    if name in WORK_PLAN_FILES or (mode == "all" and name in WORK_AUDIT_FILES):
+                        candidates.append((path, False, info.st_size))
+
+            freed_bytes = removed_items = 0
+            cleared_active_snapshot = False
+            failed_items = []
+            for path, directory, size in candidates:
+                try:
+                    shutil.rmtree(path) if directory else path.unlink()
+                except OSError:
+                    failed_items.append(path.name)
+                    if directory:
+                        freed_bytes += max(0, size - _dir_walk_sum(path)[0])
+                else:
+                    freed_bytes += size
+                    removed_items += 1
+                    if path.name.lower() == "snapshot.json" or os.path.normcase(path.name) == active_snap_name:
+                        cleared_active_snapshot = True
+
+            if mode != "stale_only":
+                self.chat_ready = False
+                self.chat_snapshot_dir = None
+                self.chat_error = None
+                self.md5_chats = defaultdict(set)
+                self.chat_md5s = defaultdict(set)
+                self.group_meta = {}
+                self.friend_meta = {}
+                self.orphan_files = []
+                self.legacy_unmatched_files = []
+                self.storage_audit_cache = None
+
+            return {
+                "ok": True,
+                "mode": mode,
+                "freed_bytes": freed_bytes,
+                "removed_items": removed_items,
+                "failed_items": failed_items,
+                "cleared_active_snapshot": cleared_active_snapshot,
+                "work_info": self.get_work_info(),
+            }
+
+    def open_work_dir(self) -> dict:
+        cur_work = self.work.resolve()
+        cur_work.mkdir(parents=True, exist_ok=True)
+        if os.name == "nt":
+            os.startfile(str(cur_work))
+        return {"ok": True, "work": str(cur_work)}
 
     def list_accounts(self) -> list[dict]:
         """Discover all available QQNT accounts on this machine (siblings, standard dirs, and saved custom paths)."""
@@ -3708,6 +4010,13 @@ def make_handler(state: MediaState, csrf_token: str):
                     self._send_json(500, {"error": str(exc)})
                 return
 
+            if path == "/api/work-info":
+                try:
+                    self._send_json(200, state.get_work_info())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/status":
                 snap = state.get_snapshot_info()
                 with state.lock:
@@ -3843,6 +4152,36 @@ def make_handler(state: MediaState, csrf_token: str):
                     ov = state.get_overview()
                     ov["qq_running"] = check_qq_running()
                     res["overview"] = ov
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/work-dir":
+                try:
+                    new_path = str(body.get("path", ""))
+                    migrate = bool(body.get("migrate", True))
+                    res = state.set_work_dir(new_path, migrate=migrate)
+                    if res.get("changed"):
+                        state.start_warmup_async()
+                        res["index_progress"] = state.get_progress()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/work-clean":
+                try:
+                    mode = str(body.get("mode", "snapshots"))
+                    res = state.clean_work_dir(mode=mode)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/open-work-dir":
+                try:
+                    res = state.open_work_dir()
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
@@ -4212,23 +4551,36 @@ def _discover_sqlcipher(preferred: Path | None = None) -> Path | None:
 
 def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
     user_data = _user_app_data_dir()
-    cfg_candidates: list[Path] = [APP_DIR / "local.config.json"]
+    user_cfg_path = user_data / "config.json"
+    cfg_candidates: list[Path] = []
+    # If the user explicitly confirmed/customized paths in Web UI, prefer user_data/config.json first.
+    if user_cfg_path.is_file():
+        try:
+            u_cfg = json.loads(user_cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(u_cfg, dict) and u_cfg.get("work_dir_confirmed"):
+                cfg_candidates.append(user_cfg_path)
+        except Exception:
+            pass
+    cfg_candidates.append(APP_DIR / "local.config.json")
     app_parts_lower = {p.lower() for p in APP_DIR.parts[-2:]}
     if "dist" in app_parts_lower or "build" in app_parts_lower:
         cfg_candidates.append(APP_DIR.parent / "local.config.json")
         cfg_candidates.append(APP_DIR.parent.parent / "local.config.json")
-    cfg_candidates.append(user_data / "config.json")
+    if user_cfg_path not in cfg_candidates:
+        cfg_candidates.append(user_cfg_path)
 
     cfg_path: Path | None = None
     cfg: dict = {}
     for cand in cfg_candidates:
         if cand.is_file():
             try:
-                cfg = json.loads(cand.read_text(encoding="utf-8-sig"))
-                cfg_path = cand
-                break
-            except Exception:
-                cfg = {}
+                data = json.loads(cand.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    cfg = data
+                    cfg_path = cand
+                    break
+            except (OSError, ValueError):
+                pass
 
     ntqq: Path | None = args.ntqq
     if ntqq is None and cfg.get("ntqq") and Path(cfg["ntqq"]).is_dir():
@@ -4260,9 +4612,19 @@ def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
         raise SystemExit(f"目录无效（未找到 nt_data 子目录）: {ntqq}")
     ntqq = ntqq.resolve()
 
+    accounts = cfg.get("accounts")
+    saved_work = None
+    if isinstance(accounts, dict):
+        saved_work = next(
+            (entry["work"] for account, entry in accounts.items()
+             if Path(account) == ntqq and isinstance(entry, dict) and entry.get("work")),
+            None,
+        )
     if args.work is not None:
         work = args.work
-    elif cfg.get("work"):
+    elif cfg.get("work_dir_confirmed") and saved_work:
+        work = Path(saved_work)
+    elif cfg.get("work") and (not cfg.get("ntqq") or Path(cfg["ntqq"]).resolve() == ntqq):
         work = Path(cfg["work"])
     elif (APP_DIR / "work" / "snapshot.json").is_file():
         work = APP_DIR / "work"

@@ -453,10 +453,35 @@
   <div class="modal-backdrop hidden" id="settingsModal">
     <div class="modal-card modal-settings">
       <div class="modal-head">
-        <h3>媒体预览与播放设置</h3>
+        <h3>设置与缓存管理</h3>
         <button class="btn btn-icon" data-close-modal="settingsModal" aria-label="关闭">&times;</button>
       </div>
       <div class="modal-body">
+        <section class="setting-group work-settings-group" aria-labelledby="workSettingsTitle">
+          <div class="work-group-head">
+            <h4 class="setting-group-title" id="workSettingsTitle">工作目录与快照缓存</h4>
+            <span class="work-hint-pill">预计 GB 级 · 可随时清理</span>
+          </div>
+          <div class="work-path-bar">
+            <p class="work-current-path" id="workSettingsPath" aria-live="polite" title="当前工作目录"></p>
+            <div class="work-path-btns">
+              <button class="btn btn-ghost btn-mini" id="openWorkDirBtn" type="button" disabled>打开</button>
+              <button class="btn btn-subtle btn-mini" id="changeWorkDirBtn" type="button" disabled>更改目录</button>
+            </div>
+          </div>
+          <dl class="work-stats">
+            <div><dt>总占用</dt><dd id="workTotalBytes">—</dd></div>
+            <div><dt>当前快照</dt><dd id="workActiveBytes">—</dd></div>
+            <div><dt>全部快照</dt><dd id="workSnapshotBytes">—</dd></div>
+            <div><dt>审计日志</dt><dd id="workAuditBytes">—</dd></div>
+          </dl>
+          <div class="work-actions">
+            <button class="btn btn-subtle work-stale-btn hidden" id="cleanStaleWorkBtn" type="button">清理过期旧快照</button>
+            <button class="btn btn-subtle" id="cleanSnapshotWorkBtn" type="button" disabled>一键清理明文快照</button>
+            <button class="btn btn-ghost work-clear-btn" id="cleanAllWorkBtn" type="button" disabled>彻底清空（含审计日志）</button>
+          </div>
+        </section>
+
         <div class="setting-group">
           <div class="setting-group-title">视频预览（封面始终加载）</div>
           <div class="setting-row">
@@ -549,6 +574,76 @@
         </div>
       </div>
     </div>
+  </div>
+
+
+  <div class="modal-backdrop hidden" id="workSetupModal">
+    <form class="modal-card modal-settings work-setup-card" id="workSetupForm" role="dialog" aria-modal="true" aria-labelledby="workSetupTitle">
+      <div class="modal-head">
+        <div class="work-modal-title-wrap">
+          <h3 id="workSetupTitle">选择工作目录</h3>
+          <span class="work-modal-sub">用于保存临时明文快照与清理日志</span>
+        </div>
+        <button class="btn btn-icon" data-close-modal="workSetupModal" type="button" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="work-forecast" role="note">
+          <svg class="work-forecast-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/>
+          </svg>
+          <p id="workForecast"></p>
+        </div>
+        <fieldset class="work-options">
+          <legend>快照与日志的保存位置</legend>
+          <label class="work-option">
+            <input type="radio" name="workLocation" value="default_user_work" checked />
+            <span class="work-option-body">
+              <span class="work-option-head">
+                <span class="work-option-title">
+                  <strong>用户目录</strong>
+                  <span class="work-badge is-rec">默认推荐</span>
+                </span>
+                <span class="work-drive-free" id="workDefaultFree"></span>
+              </span>
+              <span class="work-option-desc">跨版本自动复用，不会在桌面或下载文件夹产生多余文件。</span>
+              <code id="workDefaultPath"></code>
+            </span>
+          </label>
+          <label class="work-option">
+            <input type="radio" name="workLocation" value="exe_dir_work" />
+            <span class="work-option-body">
+              <span class="work-option-head">
+                <span class="work-option-title">
+                  <strong>程序所在目录</strong>
+                  <span class="work-badge is-port">绿色便携</span>
+                </span>
+                <span class="work-drive-free" id="workExeFree"></span>
+              </span>
+              <span class="work-option-desc">跟随 EXE 存放，程序放在 D 盘等非系统盘时不占用 C 盘空间。</span>
+              <code id="workExePath"></code>
+            </span>
+          </label>
+          <div class="work-option work-custom-option">
+            <input type="radio" name="workLocation" value="custom" id="workCustomRadio" />
+            <div class="work-option-body">
+              <label for="workCustomRadio" class="work-option-head">
+                <span class="work-option-title"><strong>自定义目录</strong></span>
+                <span class="work-option-desc" style="margin:0">任意非 QQ 目录的绝对路径</span>
+              </label>
+              <input type="text" id="workCustomPath" aria-label="自定义目录绝对路径" placeholder="例如 D:\QQNT-Work" spellcheck="false" />
+            </div>
+          </div>
+        </fieldset>
+        <label class="work-migrate hidden" id="workMigrateRow">
+          <input type="checkbox" id="workMigrate" checked />
+          <span>迁移当前已有快照与审计日志到新目录</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" id="workUseDefaultBtn" type="button">使用默认位置</button>
+        <button class="btn btn-primary" id="workSaveBtn" type="submit">确认并保存</button>
+      </div>
+    </form>
   </div>
 
   <!-- Modal 4: Duplicate Analysis & Lossless NTFS Hardlink Deduplication -->
