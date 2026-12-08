@@ -80,7 +80,15 @@
       <div class="overview-main">
         <div class="overview-headline">
           <div>
-            <span class="eyebrow">NT_DATA 本地媒体总览</span>
+            <div class="eyebrow-row">
+              <span class="eyebrow" id="overviewEyebrow">NT_DATA 本地媒体总览</span>
+              <label class="legacy-toggle-chip hidden" id="legacyTogglePill" title="检测到上层目录存在旧版 QQ 9.x 媒体目录（Image / Video / Audio），开启后将一并纳入预览、对齐与安全清理">
+                <input type="checkbox" id="legacyToggleCb" checked />
+                <span class="legacy-dot"></span>
+                <span>含老 QQ 9.x</span>
+                <em id="legacyToggleMeta"></em>
+              </label>
+            </div>
             <div class="metric-row">
               <span class="metric-big" id="totalBytesLabel">--</span>
               <span class="metric-sub" id="totalFilesLabel">正在索引...</span>
@@ -102,6 +110,10 @@
             <div class="kpi-item">
               <span class="kpi-label">孤儿未引用</span>
               <span class="kpi-val" id="kpiOrphans">--</span>
+            </div>
+            <div class="kpi-item hidden" id="kpiLegacyItem">
+              <span class="kpi-label">旧版未对齐</span>
+              <span class="kpi-val" id="kpiLegacyUnmatched" style="color:var(--c-legacy)">--</span>
             </div>
           </div>
         </div>
@@ -127,11 +139,12 @@
     <main class="workspace">
       <!-- Left Pane: Ranked Chats / Months -->
       <aside class="sidebar">
-        <div class="segmented" role="tablist">
+        <div class="segmented" id="sidebarTabs" role="tablist">
           <button class="seg-btn active" data-tab="groups" role="tab">群聊</button>
           <button class="seg-btn" data-tab="friends" role="tab">好友</button>
           <button class="seg-btn" data-tab="months" role="tab">按月浏览</button>
           <button class="seg-btn" data-tab="orphans" role="tab">孤儿</button>
+          <button class="seg-btn hidden" id="legacyTabBtn" data-tab="legacy" role="tab" title="老 QQ 9.x 中未能匹配到现存 QQNT 聊天记录的历史媒体">旧版未对齐</button>
         </div>
 
         <div class="sidebar-controls" id="sidebarControls">

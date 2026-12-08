@@ -94,6 +94,58 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
 AUDIO_EXTS = {".amr", ".silk", ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus", ".wma"}
 
+LEGACY_PREFIX = "__legacy__/"
+LEGACY_FOLDER_MAP = {"Image": "Pic", "Video": "Video", "Audio": "Ptt"}
+LEGACY_BUCKETS = (
+    ("group2", "群聊图 (Image\\Group2)"),
+    ("c2c", "好友图 (Image\\C2C)"),
+    ("video", "旧版视频 (Video)"),
+    ("audio", "旧版语音 (Audio)"),
+    ("image_other", "其他旧图 (Image)"),
+)
+QQ9_BASE48_ALPHABET = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ~@$%`(){}[]_"
+QQ9_BASE48_IDX = {ch: i for i, ch in enumerate(QQ9_BASE48_ALPHABET)}
+GUID_STEM_RE = re.compile(
+    r"^\{?([0-9a-f]{8})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{4})-([0-9a-f]{12})\}?$",
+    re.I | re.ASCII,
+)
+LEGACY_SUFFIX_RE = re.compile(r"(_tmb|_\d{1,4})$", re.I | re.ASCII)
+
+
+def decode_qq9_stem(stem: str) -> str:
+    """Decode legacy QQ 9.x filenames (32-hex MD5, GUID, or 23-char Base-48) into lowercase 32-hex MD5."""
+    s = LEGACY_SUFFIX_RE.sub("", stem)
+    if len(s) == 32:
+        m = MEDIA_STEM.fullmatch(s)
+        if m:
+            return m.group(1).lower()
+    mg = GUID_STEM_RE.fullmatch(s)
+    if mg:
+        return "".join(mg.groups()).lower()
+    if len(s) == 23:
+        n = 0
+        for ch in reversed(s):
+            digit = QQ9_BASE48_IDX.get(ch)
+            if digit is None:
+                return ""
+            n = n * 48 + digit
+        if n < (1 << 128):
+            return n.to_bytes(16, "little").hex()
+    return ""
+
+
+def _classify_legacy_bucket(legacy_dir: str, rel_sub: str) -> str:
+    if legacy_dir == "Video":
+        return "video"
+    if legacy_dir == "Audio":
+        return "audio"
+    first = rel_sub.split("/", 1)[0].lower() if "/" in rel_sub else ""
+    if first == "group2":
+        return "group2"
+    if first == "c2c":
+        return "c2c"
+    return "image_other"
+
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("video/mp4", ".mp4")
 mimetypes.add_type("audio/mp4", ".m4a")
@@ -205,8 +257,11 @@ class MediaState:
 
     def __init__(self, ntqq: Path, work: Path, sqlcipher: Path):
         self.ntqq = ntqq.resolve()
+        self.legacy_root = self.ntqq.parent.resolve()
         self.work = work.resolve()
         self.sqlcipher = sqlcipher.resolve()
+        self.include_legacy = True
+        self.legacy_detected = self._detect_legacy_dirs()
         self.lock = threading.RLock()
         self._disk_build_lock = threading.Lock()
         self._chat_build_lock = threading.Lock()
@@ -248,6 +303,7 @@ class MediaState:
         self.group_meta: dict[str, str] = {}
         self.friend_meta: dict[str, tuple[str, str]] = {}
         self.orphan_files: list[dict] = []
+        self.legacy_unmatched_files: list[dict] = []
 
         # Background Analyze job state
         self.analyze_job = {
@@ -258,6 +314,53 @@ class MediaState:
             "started_at": None,
             "finished_at": None,
         }
+
+    def _detect_legacy_dirs(self) -> bool:
+        try:
+            if is_reparse(self.legacy_root.lstat()):
+                return False
+        except OSError:
+            return False
+        for dname in LEGACY_FOLDER_MAP:
+            p = self.legacy_root / dname
+            try:
+                st = p.lstat()
+                if not is_reparse(st) and stat.S_ISDIR(st.st_mode):
+                    return True
+            except OSError:
+                continue
+        return False
+
+    def resolve_rel_path(self, rel: str, strict: bool = False) -> tuple[Path, Path, bool]:
+        """Resolve a logical media rel path to (full_path, allowed_root, is_legacy)."""
+        if not rel or "\x00" in rel:
+            raise ValueError("Invalid media path")
+        if rel.startswith(LEGACY_PREFIX):
+            sub = rel[len(LEGACY_PREFIX):]
+            parts = Path(sub).parts
+            if len(parts) < 2 or ".." in parts or parts[0] not in LEGACY_FOLDER_MAP:
+                raise ValueError(f"Illegal legacy path: {rel}")
+            root = self.legacy_root
+            folder_root = (root / parts[0]).resolve()
+            candidate = (root / sub).resolve(strict=strict)
+            if not candidate.is_relative_to(folder_root):
+                raise ValueError(f"Legacy path outside allowed folder: {rel}")
+            return candidate, root, True
+        parts = Path(rel).parts
+        if len(parts) < 2 or ".." in parts or parts[0] not in ALL_FOLDERS:
+            raise ValueError(f"Illegal nt_data path: {rel}")
+        root = (self.ntqq / "nt_data").resolve()
+        candidate = (root / rel).resolve(strict=strict)
+        if not candidate.is_relative_to(root):
+            raise ValueError(f"Path outside nt_data: {rel}")
+        return candidate, root, False
+
+    def set_include_legacy(self, enabled: bool):
+        with self.lock:
+            changed = (bool(enabled) != self.include_legacy)
+            self.include_legacy = bool(enabled)
+        if changed:
+            self.invalidate()
 
     def _set_progress(self, **kwargs):
         with self._progress_lock:
@@ -317,6 +420,8 @@ class MediaState:
             self.md5_chats = defaultdict(set)
             self.chat_md5s = defaultdict(set)
             self.orphan_files = []
+            self.legacy_unmatched_files = []
+            self.legacy_detected = self._detect_legacy_dirs()
         with self._progress_lock:
             self.index_progress.update({
                 "phase": "idle",
@@ -387,16 +492,25 @@ class MediaState:
             )
 
             nt_data = self.ntqq / "nt_data"
+            legacy_detected = self._detect_legacy_dirs()
+            scan_legacy = bool(self.include_legacy and legacy_detected)
             all_files: list[dict] = []
+            legacy_all_files: list[dict] = []
             by_md5: dict[str, list[dict]] = defaultdict(list)
             cat_stats = {f: {"bytes": 0, "files": 0} for f in ALL_FOLDERS}
             pic_sub = {"ori_bytes": 0, "ori_files": 0, "thumb_bytes": 0, "thumb_files": 0}
             month_stats: dict[str, dict] = defaultdict(
                 lambda: {"month": "", "bytes": 0, "files": 0, "Pic": 0, "Video": 0, "Emoji": 0, "File": 0, "Ptt": 0}
             )
+            nt_total_bytes = 0
+            nt_total_files = 0
+            legacy_total_bytes = 0
+            legacy_total_files = 0
 
             nt_data_str = str(nt_data)
             prefix_len = len(nt_data_str.rstrip("\\/")) + 1
+            legacy_root_str = str(self.legacy_root)
+            legacy_prefix_len = len(legacy_root_str.rstrip("\\/")) + 1
             scanned_files = 0
             scanned_bytes = 0
 
@@ -436,8 +550,33 @@ class MediaState:
                     except OSError:
                         continue
 
+            legacy_work_units: list[tuple[str, str, str]] = []
+            legacy_root_files: list[tuple[str, os.DirEntry]] = []
+            if scan_legacy:
+                for ldir in LEGACY_FOLDER_MAP:
+                    lstart = self.legacy_root / ldir
+                    if not lstart.is_dir():
+                        continue
+                    try:
+                        if is_reparse(lstart.lstat()):
+                            continue
+                        with os.scandir(str(lstart)) as top_it:
+                            for entry in top_it:
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if is_reparse(st):
+                                    continue
+                                if stat.S_ISDIR(st.st_mode):
+                                    legacy_work_units.append((ldir, entry.path, f"老QQ {ldir}/{entry.name}"))
+                                elif stat.S_ISREG(st.st_mode):
+                                    legacy_root_files.append((ldir, entry))
+                    except OSError:
+                        continue
+
             def _record_file(folder: str, entry_path: str, fname: str, cur_month: str, in_ori: bool, in_thumb: bool, st: os.stat_result):
-                nonlocal scanned_files, scanned_bytes
+                nonlocal scanned_files, scanned_bytes, nt_total_files, nt_total_bytes
                 rel = entry_path[prefix_len:].replace("\\", "/")
                 dot = fname.rfind(".")
                 stem = fname[:dot] if dot > 0 else fname
@@ -484,6 +623,8 @@ class MediaState:
                     "ext": ext,
                     "bytes": size,
                     "mtime": int(st.st_mtime),
+                    "source": "nt",
+                    "legacy_bucket": "",
                 }
                 all_files.append(meta)
                 if md5:
@@ -505,6 +646,86 @@ class MediaState:
                 ms[folder] += size
                 scanned_files += 1
                 scanned_bytes += size
+                nt_total_files += 1
+                nt_total_bytes += size
+
+            def _record_legacy_file(legacy_dir: str, entry_path: str, fname: str, st: os.stat_result):
+                nonlocal scanned_files, scanned_bytes, legacy_total_files, legacy_total_bytes
+                raw_sub = entry_path[legacy_prefix_len:].replace("\\", "/")
+                rel = LEGACY_PREFIX + raw_sub
+                inner_sub = raw_sub[len(legacy_dir) + 1:] if raw_sub.startswith(legacy_dir + "/") else fname
+                folder = LEGACY_FOLDER_MAP[legacy_dir]
+                dot = fname.rfind(".")
+                stem = fname[:dot] if dot > 0 else fname
+                ext = fname[dot:].lower() if dot > 0 else ""
+                md5 = decode_qq9_stem(stem)
+                bucket = _classify_legacy_bucket(legacy_dir, inner_sub)
+
+                if legacy_dir == "Image":
+                    sl = stem.lower()
+                    if sl.endswith("_tmb") or inner_sub.lower().startswith("thumbnails/"):
+                        variant = "thumb"
+                    else:
+                        variant = "ori"
+                elif legacy_dir == "Video":
+                    variant = "video" if ext in VIDEO_EXTS else "video_thumb"
+                else:
+                    variant = "ptt"
+
+                if ext in IMAGE_EXTS or (legacy_dir == "Image" and ext in (".null", "")):
+                    media_kind = "image"
+                elif ext in VIDEO_EXTS:
+                    media_kind = "video"
+                elif ext in AUDIO_EXTS:
+                    media_kind = "audio"
+                else:
+                    media_kind = "other"
+
+                mtime_i = int(st.st_mtime)
+                try:
+                    lt = time.localtime(mtime_i)
+                    cur_month = f"{lt.tm_year:04d}-{lt.tm_mon:02d}"
+                except Exception:
+                    cur_month = ""
+
+                size = st.st_size
+                meta = {
+                    "rel": rel,
+                    "name": fname,
+                    "folder": folder,
+                    "month": cur_month,
+                    "md5": md5,
+                    "variant": variant,
+                    "media_kind": media_kind,
+                    "ext": ext,
+                    "bytes": size,
+                    "mtime": mtime_i,
+                    "source": "qq9",
+                    "legacy_bucket": bucket,
+                }
+                all_files.append(meta)
+                legacy_all_files.append(meta)
+                if md5:
+                    by_md5[md5].append(meta)
+                cat_stats[folder]["bytes"] += size
+                cat_stats[folder]["files"] += 1
+                if folder == "Pic":
+                    if variant == "ori":
+                        pic_sub["ori_bytes"] += size
+                        pic_sub["ori_files"] += 1
+                    else:
+                        pic_sub["thumb_bytes"] += size
+                        pic_sub["thumb_files"] += 1
+                mkey = cur_month or "未分月"
+                ms = month_stats[mkey]
+                ms["month"] = mkey
+                ms["bytes"] += size
+                ms["files"] += 1
+                ms[folder] += size
+                scanned_files += 1
+                scanned_bytes += size
+                legacy_total_files += 1
+                legacy_total_bytes += size
 
             for folder, entry in root_files_to_scan:
                 try:
@@ -513,9 +734,11 @@ class MediaState:
                     continue
                 _record_file(folder, entry.path, entry.name, "", False, False, st)
 
-            total_units = max(1, len(work_units))
-            for u_idx, (folder, u_path, u_label, u_month, u_ori, u_thumb) in enumerate(work_units):
-                base_pct = 1.0 + (disk_max_pct - 1.0) * (u_idx / total_units)
+            total_units = max(1, len(work_units) + len(legacy_work_units))
+            unit_done = 0
+            for folder, u_path, u_label, u_month, u_ori, u_thumb in work_units:
+                base_pct = 1.0 + (disk_max_pct - 1.0) * (unit_done / total_units)
+                unit_done += 1
                 self._set_progress(
                     phase="disk",
                     percent=round(base_pct, 1),
@@ -560,6 +783,53 @@ class MediaState:
                     except OSError:
                         continue
 
+            if scan_legacy:
+                for ldir, entry in legacy_root_files:
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    _record_legacy_file(ldir, entry.path, entry.name, st)
+
+                for ldir, u_path, u_label in legacy_work_units:
+                    base_pct = 1.0 + (disk_max_pct - 1.0) * (unit_done / total_units)
+                    unit_done += 1
+                    self._set_progress(
+                        phase="disk",
+                        percent=round(base_pct, 1),
+                        stage_label=f"{stage_prefix} · 扫描老 QQ 媒体目录 ({u_label})",
+                        detail=f"已扫描 {scanned_files:,} 个文件 · {scanned_bytes / (1024**3):.2f} GB",
+                        files_scanned=scanned_files,
+                        bytes_scanned=scanned_bytes,
+                    )
+                    stack_l = [u_path]
+                    while stack_l:
+                        cur_dir = stack_l.pop()
+                        try:
+                            with os.scandir(cur_dir) as it:
+                                for entry in it:
+                                    try:
+                                        st = entry.stat(follow_symlinks=False)
+                                    except OSError:
+                                        continue
+                                    if is_reparse(st):
+                                        continue
+                                    mode = st.st_mode
+                                    if stat.S_ISDIR(mode):
+                                        stack_l.append(entry.path)
+                                        continue
+                                    if not stat.S_ISREG(mode):
+                                        continue
+                                    _record_legacy_file(ldir, entry.path, entry.name, st)
+                                    if scanned_files % 1200 == 0:
+                                        self._set_progress(
+                                            files_scanned=scanned_files,
+                                            bytes_scanned=scanned_bytes,
+                                            detail=f"已扫描 {scanned_files:,} 个文件 · {scanned_bytes / (1024**3):.2f} GB",
+                                        )
+                        except OSError:
+                            continue
+
             total_bytes = sum(v["bytes"] for v in cat_stats.values())
             total_files = sum(v["files"] for v in cat_stats.values())
             months_sorted = sorted(
@@ -567,13 +837,22 @@ class MediaState:
                 key=lambda x: (x["month"] != "未分月", x["month"]),
                 reverse=True,
             )
+            legacy_all_files.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
 
             with self.lock:
                 self.all_files = all_files
                 self.by_md5 = by_md5
+                self.legacy_detected = legacy_detected
+                self.legacy_unmatched_files = legacy_all_files
                 self.disk_summary = {
                     "total_bytes": total_bytes,
                     "total_files": total_files,
+                    "nt_total_bytes": nt_total_bytes,
+                    "nt_total_files": nt_total_files,
+                    "legacy_detected": legacy_detected,
+                    "include_legacy": self.include_legacy,
+                    "legacy_total_bytes": legacy_total_bytes,
+                    "legacy_total_files": legacy_total_files,
                     "categories": cat_stats,
                     "pic_breakdown": pic_sub,
                     "months": months_sorted,
@@ -712,9 +991,15 @@ class MediaState:
 
                 orphans = [
                     f for f in self.all_files
-                    if f["md5"] and f["md5"] not in referenced_md5s
+                    if f.get("source", "nt") == "nt" and f["md5"] and f["md5"] not in referenced_md5s
                 ]
                 orphans.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+
+                legacy_unmatched = [
+                    f for f in self.all_files
+                    if f.get("source") == "qq9" and (not f["md5"] or f["md5"] not in referenced_md5s)
+                ]
+                legacy_unmatched.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
 
                 with self.lock:
                     self.md5_chats = md5_chats
@@ -722,6 +1007,7 @@ class MediaState:
                     self.group_meta = g_names
                     self.friend_meta = f_names
                     self.orphan_files = orphans
+                    self.legacy_unmatched_files = legacy_unmatched
                     self.chat_snapshot_dir = folder.name
                     self.chat_ready = True
                     self.chat_error = None
@@ -730,7 +1016,7 @@ class MediaState:
                     phase="ready",
                     percent=100.0,
                     stage_label="索引构建完成",
-                    detail=f"已对齐 {len(referenced_md5s):,} 个媒体 MD5 · {len(orphans):,} 个孤儿文件",
+                    detail=f"已对齐 {len(referenced_md5s):,} 个媒体 MD5 · {len(orphans):,} 个孤儿 · {len(legacy_unmatched):,} 个老 QQ 未对齐",
                 )
             except Exception as exc:
                 with self.lock:
@@ -766,6 +1052,24 @@ class MediaState:
                 out["orphan_bytes"] = 0
                 out["orphan_files"] = 0
                 out["referenced_md5s"] = 0
+
+            leg_unmatched_bytes = sum(f["bytes"] for f in self.legacy_unmatched_files)
+            leg_unmatched_files = len(self.legacy_unmatched_files)
+            leg_total_bytes = out.get("legacy_total_bytes", 0)
+            leg_total_files = out.get("legacy_total_files", 0)
+            out["legacy_unmatched_bytes"] = leg_unmatched_bytes
+            out["legacy_unmatched_files"] = leg_unmatched_files
+            out["legacy_matched_bytes"] = max(0, leg_total_bytes - leg_unmatched_bytes) if self.chat_ready else 0
+            out["legacy_matched_files"] = max(0, leg_total_files - leg_unmatched_files) if self.chat_ready else 0
+
+            bucket_acc = {bk: {"bucket": bk, "label": blabel, "bytes": 0, "files": 0} for bk, blabel in LEGACY_BUCKETS}
+            for f in self.legacy_unmatched_files:
+                bk = f.get("legacy_bucket") or "image_other"
+                if bk not in bucket_acc:
+                    bk = "image_other"
+                bucket_acc[bk]["bytes"] += f["bytes"]
+                bucket_acc[bk]["files"] += 1
+            out["legacy_buckets"] = [b for b in bucket_acc.values() if b["files"] > 0]
             return out
 
     def get_chats(self, mode: str, folders: set[str], query: str, sort_by: str) -> list[dict]:
@@ -843,6 +1147,8 @@ class MediaState:
         acc = defaultdict(lambda: {"bytes": 0, "unique_bytes": 0, "files": 0})
         orphan_bytes = 0
         orphan_files = 0
+        legacy_un_bytes = 0
+        legacy_un_files = 0
         with self.lock:
             for e in self.all_files:
                 if (e["month"] or "未分月") != month:
@@ -852,8 +1158,12 @@ class MediaState:
                 md5 = e["md5"]
                 refs = self.md5_chats.get(md5) if md5 else None
                 if not refs:
-                    orphan_bytes += e["bytes"]
-                    orphan_files += 1
+                    if e.get("source") == "qq9":
+                        legacy_un_bytes += e["bytes"]
+                        legacy_un_files += 1
+                    else:
+                        orphan_bytes += e["bytes"]
+                        orphan_files += 1
                     continue
                 is_unique = len(refs) == 1
                 for ck in refs:
@@ -888,11 +1198,22 @@ class MediaState:
                     "kind": "orphan",
                     "id": "all",
                     "month": month,
-                    "name": "孤儿 / 未归属媒体",
+                    "name": "孤儿 / 未归属媒体 (QQNT)",
                     "qq_number": "",
                     "bytes": orphan_bytes,
                     "unique_bytes": orphan_bytes,
                     "files": orphan_files,
+                })
+            if legacy_un_files > 0:
+                rows.append({
+                    "kind": "legacy_unmatched",
+                    "id": "all",
+                    "month": month,
+                    "name": "旧版 QQ 未对齐媒体",
+                    "qq_number": "",
+                    "bytes": legacy_un_bytes,
+                    "unique_bytes": legacy_un_bytes,
+                    "files": legacy_un_files,
                 })
         rows.sort(key=lambda r: (-r["bytes"], r["id"]))
         return rows
@@ -966,7 +1287,7 @@ class MediaState:
         chat_months: str = "",
     ) -> dict:
         self.ensure_disk_index()
-        if kind in ("group", "friend", "orphan", "multi_months", "multi_chats", "disk"):
+        if kind in ("group", "friend", "orphan", "legacy_unmatched", "multi_months", "multi_chats", "disk"):
             self.ensure_chat_index()
             if kind in ("group", "friend", "orphan", "multi_chats") and not self.chat_ready:
                 return {"items": [], "total": 0, "months": [], "month_stats": [], "total_bytes": 0, "unique_bytes": 0}
@@ -1019,7 +1340,11 @@ class MediaState:
                             refs = md5_chats.get(md5) if (chat_ready and md5) else None
                             for ck, cid in mc_by_month[mkey]:
                                 if ck == "orphan":
-                                    if not refs:
+                                    if not refs and e.get("source", "nt") == "nt":
+                                        matched = True
+                                        break
+                                elif ck == "legacy_unmatched":
+                                    if not refs and e.get("source") == "qq9":
                                         matched = True
                                         break
                                 elif refs and (ck, cid) in refs:
@@ -1077,6 +1402,12 @@ class MediaState:
                                 yield e, sc, uniq
                 elif kind == "orphan":
                     for e in self.orphan_files:
+                        yield e, 0, True
+                elif kind == "legacy_unmatched":
+                    want_bucket = chat_id if chat_id and chat_id != "all" else ""
+                    for e in self.legacy_unmatched_files:
+                        if want_bucket and e.get("legacy_bucket") != want_bucket:
+                            continue
                         yield e, 0, True
                 else:
                     chat_key = (kind, chat_id)
@@ -1142,13 +1473,16 @@ class MediaState:
             page_raw = filtered_raw[offset : offset + limit]
 
             page = []
-            nt_data_root = self.ntqq / "nt_data"
             for e, sc, uniq in page_raw:
                 item = dict(e)
                 item["shared_count"] = sc
                 item["is_unique"] = uniq
                 if e["media_kind"] == "image":
-                    real_ext, is_anim = sniff_image_format(nt_data_root / e["rel"])
+                    try:
+                        img_path, _, _ = self.resolve_rel_path(e["rel"], strict=False)
+                        real_ext, is_anim = sniff_image_format(img_path)
+                    except Exception:
+                        real_ext, is_anim = "", False
                     item["real_ext"] = real_ext or e["ext"]
                     item["is_animated"] = is_anim
                 else:
@@ -1370,10 +1704,13 @@ class MediaState:
             it.get("type") in ("chat", "orphans", "month_chat")
             for it in items
         )
+        has_legacy_rule = any(it.get("type") == "legacy_unmatched" for it in items)
         if needs_chat:
             self.ensure_chat_index()
             if not self.chat_ready:
                 raise ValueError("计划包含会话或孤儿项，请先解锁数据库快照。")
+        elif has_legacy_rule and self.get_snapshot_info()["has_snapshot"]:
+            self.ensure_chat_index()
 
         global_excluded: set[str] = {str(r) for r in (exclude_rels or []) if r}
         all_selected_chats: set[tuple[str, str]] = set()
@@ -1484,6 +1821,18 @@ class MediaState:
                             if e["rel"] not in seen_rel:
                                 seen_rel.add(e["rel"])
                                 candidates.append(e)
+                    elif ck == "legacy_unmatched":
+                        for e in self.legacy_unmatched_files:
+                            if (e["month"] or "未分月") != m_target:
+                                continue
+                            if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                                continue
+                            if e["rel"] in item_excluded:
+                                excluded_hits.add(e["rel"])
+                                continue
+                            if e["rel"] not in seen_rel:
+                                seen_rel.add(e["rel"])
+                                candidates.append(e)
                     elif ck in ("group", "friend") and cid:
                         hashes = self.chat_md5s.get((ck, cid), set())
                         for h in hashes:
@@ -1521,6 +1870,22 @@ class MediaState:
                             seen_rel.add(e["rel"])
                             candidates.append(e)
 
+                elif rtype == "legacy_unmatched":
+                    want_bucket = str(it.get("bucket") or "all")
+                    for e in self.legacy_unmatched_files:
+                        if want_bucket and want_bucket != "all" and e.get("legacy_bucket") != want_bucket:
+                            continue
+                        if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                            continue
+                        if months and (e["month"] or "未分月") not in months:
+                            continue
+                        if e["rel"] in item_excluded:
+                            excluded_hits.add(e["rel"])
+                            continue
+                        if e["rel"] not in seen_rel:
+                            seen_rel.add(e["rel"])
+                            candidates.append(e)
+
             if has_orphans:
                 snap_file = self.work / "snapshot.json"
                 if snap_file.is_file():
@@ -1532,16 +1897,17 @@ class MediaState:
                     except Exception:
                         pass
 
-        nt_data = (self.ntqq / "nt_data").resolve()
         candidates.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
         rows = []
         by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
         sample = []
         total_bytes = 0
+        legacy_count = 0
 
         for item in candidates:
-            full = (nt_data / item["rel"]).resolve()
-            if not full.is_relative_to(nt_data):
+            try:
+                full, _, is_leg = self.resolve_rel_path(item["rel"], strict=False)
+            except ValueError:
                 continue
             try:
                 info = full.lstat()
@@ -1552,6 +1918,8 @@ class MediaState:
             size, mtime_ns, dev, ino = file_version(info)
             rows.append((str(full), size, item["md5"] or "", mtime_ns, dev, ino))
             total_bytes += size
+            if is_leg:
+                legacy_count += 1
             by_folder[item["folder"]]["files"] += 1
             by_folder[item["folder"]]["bytes"] += size
             if len(sample) < 80:
@@ -1560,6 +1928,7 @@ class MediaState:
                     "path": str(full),
                     "name": item["name"],
                     "folder": item["folder"],
+                    "source": item.get("source", "nt"),
                     "bytes": size,
                     "md5": item["md5"] or "",
                     "is_image": item["media_kind"] == "image",
@@ -1584,6 +1953,8 @@ class MediaState:
             banner += f" 已自动保护 {protected_cnt:,} 个被未选中会话共用的 MD5 文件。"
         if excluded_hits:
             banner += f" 已按单张微调排除保留 {len(excluded_hits):,} 个文件。"
+        if legacy_count > 0:
+            banner += f" 包含 {legacy_count:,} 个老 QQ 9.x 历史媒体文件（仅清理 Image/Video/Audio，不触碰 Msg3.0.db）。"
         if manual_shared_count > 0:
             banner += f" ⚠️ 注意：你单独勾选的文件中有 {manual_shared_count} 个被多个会话共用，确认删除将一并移除。"
         banner += " 绝不修改聊天文字数据库。"
@@ -1722,7 +2093,6 @@ class MediaState:
                         candidates.append(item)
             protected_shared_md5s = len(protected_set)
 
-        nt_data = (self.ntqq / "nt_data").resolve()
         rows = []
         by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
         sample = []
@@ -1731,8 +2101,9 @@ class MediaState:
         candidates.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
 
         for item in candidates:
-            full = (nt_data / item["rel"]).resolve()
-            if not full.is_relative_to(nt_data):
+            try:
+                full, _, _ = self.resolve_rel_path(item["rel"], strict=False)
+            except ValueError:
                 continue
             try:
                 info = full.lstat()
@@ -1815,14 +2186,29 @@ class MediaState:
             if not permit.get("previewed"):
                 raise ValueError("请先完成 Dry-Run 预览。")
             rows = list(csv.DictReader(io.StringIO(raw_plan.decode("utf-8-sig"), newline="")))
-            root = (self.ntqq / "nt_data").resolve()
+            nt_root = (self.ntqq / "nt_data").resolve()
+            legacy_root = self.legacy_root
             targets = []
             for row in rows:
                 p = Path(row["path"])
-                parts = p.relative_to(root).parts
-                if len(parts) < 2 or ".." in parts or parts[0] not in ALL_FOLDERS:
+                base_root = None
+                parts = ()
+                try:
+                    parts = p.relative_to(nt_root).parts
+                    if len(parts) >= 2 and ".." not in parts and parts[0] in ALL_FOLDERS:
+                        base_root = nt_root
+                except ValueError:
+                    pass
+                if base_root is None:
+                    try:
+                        parts = p.relative_to(legacy_root).parts
+                        if len(parts) >= 2 and ".." not in parts and parts[0] in LEGACY_FOLDER_MAP:
+                            base_root = legacy_root
+                    except ValueError:
+                        pass
+                if base_root is None:
                     raise ValueError(f"非法删除路径: {p}")
-                for d in (root, *reversed(p.parents[: len(parts) - 1])):
+                for d in (base_root, *reversed(p.parents[: len(parts) - 1])):
                     if is_reparse(d.lstat()):
                         raise ValueError(f"检测到符号链接/重解析点: {d}")
                 info = p.lstat()
@@ -1938,7 +2324,10 @@ def build_image_thumbnail(candidate: Path, info: os.stat_result, cache: _ThumbCa
         return None
     ext = candidate.suffix.lower()
     if ext not in IMAGE_EXTS:
-        return None
+        real_ext, _ = sniff_image_format(candidate)
+        if not real_ext:
+            return None
+        ext = real_ext
     # Small static images are already fast to serve directly
     if ext != ".gif" and info.st_size <= 140 * 1024:
         return None
@@ -1966,23 +2355,27 @@ def build_image_thumbnail(candidate: Path, info: os.stat_result, cache: _ThumbCa
         return None
 
 
-def _find_video_sibling_thumb(candidate: Path, nt_data_root: Path) -> Path | None:
-    """Locate QQNT's pre-generated Video/<month>/Thumb/<md5>_0.png cover if present."""
-    thumb_dir = candidate.parent.parent / "Thumb"
-    if not thumb_dir.is_dir():
-        return None
+def _find_video_sibling_thumb(candidate: Path, allowed_root: Path) -> Path | None:
+    """Locate pre-generated video cover in QQNT (Video/<month>/Thumb/<md5>_0.png) or QQ9 (Video/<MD5>.png)."""
     stem = candidate.stem
-    for name in (f"{stem}_0.png", f"{stem}_0.jpg", f"{stem}.png", f"{stem}.jpg", f"{stem}_0.webp"):
-        p = thumb_dir / name
-        try:
-            resolved = p.resolve(strict=True)
-            if not resolved.is_relative_to(nt_data_root):
+    search_dirs = []
+    thumb_dir = candidate.parent.parent / "Thumb"
+    if thumb_dir.is_dir():
+        search_dirs.append(thumb_dir)
+    if candidate.parent.is_dir():
+        search_dirs.append(candidate.parent)
+    for d in search_dirs:
+        for name in (f"{stem}_0.png", f"{stem}_0.jpg", f"{stem}.png", f"{stem}.jpg", f"{stem}_0.webp", f"{stem}.webp"):
+            p = d / name
+            try:
+                resolved = p.resolve(strict=True)
+                if resolved == candidate or not resolved.is_relative_to(allowed_root):
+                    continue
+                st = resolved.lstat()
+                if not is_reparse(st) and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                    return resolved
+            except OSError:
                 continue
-            st = resolved.lstat()
-            if not is_reparse(st) and stat.S_ISREG(st.st_mode) and st.st_size > 0:
-                return resolved
-        except OSError:
-            continue
     return None
 
 
@@ -2381,6 +2774,18 @@ def make_handler(state: MediaState, csrf_token: str):
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
                 return
 
+            if path == "/api/toggle-legacy":
+                enabled = bool(body.get("enabled", True))
+                state.set_include_legacy(enabled)
+                if body.get("async"):
+                    state.start_warmup_async()
+                    self._send_json(200, {"ok": True, "include_legacy": state.include_legacy, "index_progress": state.get_progress()})
+                    return
+                data = state.get_overview()
+                data["qq_running"] = check_qq_running()
+                self._send_json(200, data)
+                return
+
             if path == "/api/refresh":
                 state.invalidate()
                 if body.get("async"):
@@ -2455,17 +2860,14 @@ def make_handler(state: MediaState, csrf_token: str):
 
             self._send_json(404, {"error": "Not found"})
 
-        def _resolve_media_file(self, rel: str) -> tuple[Path, os.stat_result] | None:
-            if not rel or ".." in Path(rel).parts:
-                self._send_json(400, {"error": "Invalid path"})
-                return None
+        def _resolve_media_file(self, rel: str) -> tuple[Path, os.stat_result, Path] | None:
             try:
-                candidate = (nt_data_root / rel).resolve(strict=True)
+                candidate, allowed_root, _ = state.resolve_rel_path(rel, strict=True)
             except FileNotFoundError:
                 self._send_json(404, {"error": "File not found"})
                 return None
-            if not candidate.is_relative_to(nt_data_root):
-                self._send_json(403, {"error": "Path outside nt_data"})
+            except ValueError as exc:
+                self._send_json(403, {"error": str(exc)})
                 return None
             try:
                 info = candidate.lstat()
@@ -2475,7 +2877,7 @@ def make_handler(state: MediaState, csrf_token: str):
             if is_reparse(info) or not stat.S_ISREG(info.st_mode):
                 self._send_json(403, {"error": "Not a regular file"})
                 return None
-            return candidate, info
+            return candidate, info, allowed_root
 
         def _parse_range(self, range_header: str, total_size: int, max_open_chunk: int | None = None) -> tuple[int, int] | None:
             spec = range_header[6:].split(",")[0].strip()
@@ -2505,7 +2907,7 @@ def make_handler(state: MediaState, csrf_token: str):
             resolved = self._resolve_media_file(rel)
             if resolved is None:
                 return
-            candidate, info = resolved
+            candidate, info, _allowed_root = resolved
             try:
                 ctype, audio_bytes, fmt_label, dl_ext = transcode_audio_for_browser(candidate, info, audio_cache)
             except ValueError as exc:
@@ -2560,12 +2962,12 @@ def make_handler(state: MediaState, csrf_token: str):
             resolved = self._resolve_media_file(rel)
             if resolved is None:
                 return
-            candidate, info = resolved
+            candidate, info, allowed_root = resolved
 
             if thumb:
                 ext = candidate.suffix.lower()
                 if ext in VIDEO_EXTS:
-                    thumb_res = build_video_thumbnail(candidate, nt_data_root, info, thumb_cache)
+                    thumb_res = build_video_thumbnail(candidate, allowed_root, info, thumb_cache)
                     if thumb_res is not None:
                         t_ctype, t_bytes = thumb_res
                         self.send_response(200)
@@ -2590,7 +2992,7 @@ def make_handler(state: MediaState, csrf_token: str):
                     return
 
             ctype = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
-            if candidate.suffix.lower() in IMAGE_EXTS:
+            if candidate.suffix.lower() in IMAGE_EXTS or candidate.suffix.lower() in (".null", ""):
                 real_ext, _ = sniff_image_format(candidate)
                 if real_ext:
                     ctype = mimetypes.guess_type("x" + real_ext)[0] or ctype

@@ -468,6 +468,44 @@
     document.getElementById("kpiOri").textContent = fmtBytes(ov.pic_breakdown?.ori_bytes || 0);
     document.getElementById("kpiThumb").textContent = fmtBytes(ov.pic_breakdown?.thumb_bytes || 0);
 
+    const legacyDetected = Boolean(ov.legacy_detected);
+    const includeLegacy = Boolean(ov.include_legacy);
+    const showLegacyUI = legacyDetected && includeLegacy && (ov.legacy_total_files || 0) > 0;
+
+    const eyebrowEl = document.getElementById("overviewEyebrow");
+    if (eyebrowEl) {
+      eyebrowEl.textContent = showLegacyUI ? "NT_DATA + 老 QQ 9.x 媒体总览" : "NT_DATA 本地媒体总览";
+    }
+    const legPill = document.getElementById("legacyTogglePill");
+    const legCb = document.getElementById("legacyToggleCb");
+    const legMeta = document.getElementById("legacyToggleMeta");
+    if (legPill && legCb && legMeta) {
+      legPill.classList.toggle("hidden", !legacyDetected);
+      legCb.checked = includeLegacy;
+      legPill.classList.toggle("is-off", !includeLegacy);
+      legMeta.textContent = includeLegacy && ov.legacy_total_bytes > 0
+        ? fmtBytes(ov.legacy_total_bytes)
+        : (includeLegacy ? "0 B" : "已关闭");
+    }
+
+    const kpiLegItem = document.getElementById("kpiLegacyItem");
+    const kpiLegVal = document.getElementById("kpiLegacyUnmatched");
+    if (kpiLegItem && kpiLegVal) {
+      kpiLegItem.classList.toggle("hidden", !showLegacyUI);
+      kpiLegVal.textContent = fmtBytes(ov.legacy_unmatched_bytes || 0);
+    }
+
+    const legTabBtn = document.getElementById("legacyTabBtn");
+    const tabsBar = document.getElementById("sidebarTabs");
+    if (legTabBtn && tabsBar) {
+      legTabBtn.classList.toggle("hidden", !showLegacyUI);
+      tabsBar.classList.toggle("has-5-tabs", showLegacyUI);
+    }
+    if (!showLegacyUI && state.tab === "legacy") {
+      state.tab = ov.chat_ready ? "groups" : "months";
+      document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === state.tab));
+    }
+
     const snapBtn = document.getElementById("snapshotBtnLabel");
     if (ov.chat_ready) {
       document.getElementById("kpiChats").textContent = `${ov.groups_count} 群 · ${ov.friends_count} 好友`;
@@ -493,9 +531,13 @@
       .map((s) => `<div class="storage-seg" style="width:${(s.bytes / total * 100).toFixed(2)}%;background:${s.color}" title="${s.label}: ${fmtBytes(s.bytes)}"></div>`)
       .join("");
 
+    const legLegend = showLegacyUI
+      ? `<span class="legend-item" style="margin-left:auto;color:var(--c-legacy)"><span class="legend-swatch" style="background:var(--c-legacy)"></span>含老 QQ 9.x <strong>${fmtBytes(ov.legacy_total_bytes)}</strong>${ov.chat_ready ? `（已对齐 ${fmtBytes(ov.legacy_matched_bytes)} · 未对齐 ${fmtBytes(ov.legacy_unmatched_bytes)}）` : ""}</span>`
+      : "";
+
     document.getElementById("categoryLegend").innerHTML = segs
       .map((s) => `<span class="legend-item"><span class="legend-swatch" style="background:${s.color}"></span>${s.label} <strong>${fmtBytes(s.bytes)}</strong></span>`)
-      .join("");
+      .join("") + legLegend;
   }
 
   /* ==================== Month Multi-Select Popover (Requirement 1) ==================== */
@@ -679,7 +721,7 @@
     const tok = `${month}|${scObj.kind}:${scObj.id}`;
     return {
       key: `month_chat|${tok}|${fKey}|all`,
-      tag: scObj.kind === "group" ? "群" : scObj.kind === "friend" ? "友" : "孤",
+      tag: scObj.kind === "group" ? "群" : scObj.kind === "friend" ? "友" : scObj.kind === "legacy_unmatched" ? "旧" : "孤",
       tagCls: scObj.kind,
       title: `${month} · ${scObj.name}`,
       scope: `${folders.join(", ")} · ${variantLabel("all")}`,
@@ -772,7 +814,7 @@
             const scChecked = isWhole || state.selectedMonthChats.has(subKey);
             const scDel = delWhole || delSubSet.has(`${sc.kind}:${sc.id}`);
             const scActive = state.activeView?.kind === "multi_months" && state.activeView.monthChats?.length === 1 && state.activeView.monthChats[0] === subKey && !state.activeView.wholeMonths?.length;
-            const tagText = sc.kind === "group" ? "群" : sc.kind === "friend" ? "友" : "孤";
+            const tagText = sc.kind === "group" ? "群" : sc.kind === "friend" ? "友" : sc.kind === "legacy_unmatched" ? "旧" : "孤";
             return `
               <div class="subchat-row ${scActive ? "active" : ""} ${scDel ? "is-del" : ""}" data-subkey="${escapeHtml(subKey)}" data-month="${escapeHtml(m.month)}">
                 <input type="checkbox" class="chat-check subchat-check" data-subkey="${escapeHtml(subKey)}" title="蓝框：筛选查看该会话" ${scChecked ? "checked" : ""} />
@@ -988,7 +1030,7 @@
           monthChats: [subKey],
           singleSubObj: scObj,
           title: `${month} · ${scObj.name}`,
-          sub: `${scObj.kind === "group" ? "群聊" : scObj.kind === "friend" ? "好友" : "孤儿"} · 该月占用 ${fmtBytes(scObj.bytes)}（独享 ${fmtBytes(scObj.unique_bytes)}）· ${scObj.files.toLocaleString()} 项`,
+          sub: `${scObj.kind === "group" ? "群聊" : scObj.kind === "friend" ? "好友" : scObj.kind === "legacy_unmatched" ? "旧版 QQ 未对齐" : "QQNT 孤儿"} · 该月占用 ${fmtBytes(scObj.bytes)}（独享 ${fmtBytes(scObj.unique_bytes)}）· ${scObj.files.toLocaleString()} 项`,
         });
         renderMonthsTree();
       });
@@ -1055,12 +1097,196 @@
     listEl.scrollTop = prevScrollTop;
   }
 
+  function isLegacyBucketMarkedDelete(bucket) {
+    for (const entry of state.planItems.values()) {
+      const p = entry.payload;
+      if (p?.type === "legacy_unmatched" && (p.bucket === "all" || p.bucket === bucket) && (!p.months || p.months.length === 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function clearLegacyBucketDeletePlans(bucket) {
+    for (const [k, entry] of Array.from(state.planItems.entries())) {
+      const p = entry.payload;
+      if (p?.type === "legacy_unmatched" && (bucket === "all" || p.bucket === bucket)) {
+        state.planItems.delete(k);
+      }
+    }
+    pruneOrphanExclusions();
+  }
+
+  function makeLegacyBucketPlanEntry(bucket, label, estBytes) {
+    return {
+      key: `legacy_unmatched|${bucket}|ALL|${ALL_FOLDERS.slice().sort().join(",")}|all`,
+      tag: "旧",
+      tagCls: "legacy_unmatched",
+      title: bucket === "all" ? "全部老 QQ 未对齐媒体" : `老 QQ 未对齐 · ${label}`,
+      scope: `全部月份 · 全部类型 · 原图+缩略图`,
+      estBytes: estBytes || 0,
+      payload: {
+        type: "legacy_unmatched",
+        bucket,
+        months: [],
+        folders: ALL_FOLDERS.slice(),
+        variant: "all",
+      },
+    };
+  }
+
+  function renderLegacySidebar() {
+    const listEl = document.getElementById("sidebarList");
+    const ov = state.overview || {};
+    const chatReady = Boolean(ov.chat_ready);
+    const totalBytes = ov.legacy_unmatched_bytes || 0;
+    const totalFiles = ov.legacy_unmatched_files || 0;
+    const matchedBytes = ov.legacy_matched_bytes || 0;
+    const matchedFiles = ov.legacy_matched_files || 0;
+    const buckets = ov.legacy_buckets || [];
+    const activeBucket = state.activeView?.kind === "legacy_unmatched" ? (state.activeView.id || "all") : "";
+
+    const bannerText = chatReady
+      ? `此处仅展示老 QQ 9.x（Image / Video / Audio）中<strong>未能命中现存 QQNT 聊天记录</strong>的历史文件，与新 QQ「孤儿」分开统计。<br/>已成功对齐的 <strong>${fmtBytes(matchedBytes)}</strong>（${matchedFiles.toLocaleString()} 项）已自动归入「群聊 / 好友」并标注 <code>QQ9</code>。`
+      : `当前尚未解锁 QQNT 数据库快照，暂展示全部老 QQ 9.x 媒体（<strong>${fmtBytes(totalBytes)}</strong>）。解锁快照后会自动把能命中的历史图/视频归入「群聊 / 好友」。`;
+
+    const bucketIcons = {
+      all: ["旧", "var(--c-legacy)"],
+      group2: ["群", "#7c3aed"],
+      c2c: ["友", "#9333ea"],
+      video: ["视", "#d97706"],
+      audio: ["音", "#e11d48"],
+      image_other: ["图", "#6366f1"],
+    };
+
+    const rows = [
+      {
+        bucket: "all",
+        label: chatReady ? "全部老 QQ 未对齐媒体" : "全部老 QQ 9.x 媒体",
+        sub: "包含下方所有分类（仅清理媒体，不触碰 Msg3.0.db）",
+        bytes: totalBytes,
+        files: totalFiles,
+      },
+      ...buckets.map((b) => ({
+        bucket: b.bucket,
+        label: b.label,
+        sub: b.bucket === "group2"
+          ? "旧版群聊图片与 _tmb 缩略图"
+          : b.bucket === "c2c"
+            ? "旧版好友私聊图片缓存"
+            : b.bucket === "video"
+              ? "旧版短视频与封面图"
+              : b.bucket === "audio"
+                ? "旧版 SILK v3 语音（可直接试听）"
+                : "旧版 Image 目录下的其他图片",
+        bytes: b.bytes,
+        files: b.files,
+      })),
+    ];
+
+    listEl.innerHTML = `<div class="legacy-info-banner">${bannerText}</div>` + rows.map((r) => {
+      const [ico, bg] = bucketIcons[r.bucket] || ["旧", "var(--c-legacy)"];
+      const isAct = activeBucket === r.bucket;
+      const isDel = isLegacyBucketMarkedDelete(r.bucket);
+      return `
+        <div class="chat-row legacy-bucket-row ${isAct ? "active" : ""} ${isDel ? "is-del" : ""}" data-bucket="${escapeHtml(r.bucket)}">
+          <div class="avatar" style="background:${bg}">${ico}</div>
+          <div class="chat-main">
+            <div class="chat-name">${escapeHtml(r.label)}</div>
+            <div class="chat-meta">${escapeHtml(r.sub)}</div>
+          </div>
+          <div class="chat-size">
+            <span class="chat-size-main">${fmtBytes(r.bytes)}</span>
+            <span class="chat-size-sub">${r.files.toLocaleString()} 项</span>
+          </div>
+          <label class="month-del-slot ${isDel ? "is-checked" : ""}" title="红框：标记/取消该分类加入清理计划">
+            <input type="checkbox" class="del-check legacy-del-check" data-bucket="${escapeHtml(r.bucket)}" ${isDel ? "checked" : ""} />
+          </label>
+        </div>`;
+    }).join("");
+
+    listEl.querySelectorAll(".legacy-bucket-row").forEach((row) => {
+      const bucket = row.dataset.bucket;
+      const rObj = rows.find((x) => x.bucket === bucket);
+      if (!rObj) return;
+      row.addEventListener("click", (e) => {
+        if (e.target.closest(".month-del-slot")) return;
+        selectView({
+          kind: "legacy_unmatched",
+          id: bucket,
+          bucketObj: rObj,
+          title: rObj.label,
+          sub: `共 ${rObj.files.toLocaleString()} 个文件（${fmtBytes(rObj.bytes)}）· ${chatReady ? "未能匹配到现存 nt_msg.db 聊天记录的老 QQ 9.x 历史媒体" : "老 QQ 9.x 历史媒体（未解锁数据库对齐）"}`,
+        });
+        renderLegacySidebar();
+      });
+
+      const delSlot = row.querySelector(".month-del-slot");
+      const delCb = row.querySelector(".legacy-del-check");
+      delSlot.addEventListener("click", (e) => e.stopPropagation());
+      delCb.addEventListener("change", () => {
+        if (bucket === "all") {
+          clearLegacyBucketDeletePlans("all");
+          if (delCb.checked) {
+            const entry = makeLegacyBucketPlanEntry("all", rObj.label, rObj.bytes);
+            state.planItems.set(entry.key, entry);
+            clearExclusionsForPayload(entry.payload);
+            pruneRedundantManualPicks();
+          }
+        } else {
+          if (isLegacyBucketMarkedDelete("all")) {
+            clearLegacyBucketDeletePlans("all");
+            buckets.forEach((b) => {
+              if (b.bucket !== bucket) {
+                const entry = makeLegacyBucketPlanEntry(b.bucket, b.label, b.bytes);
+                state.planItems.set(entry.key, entry);
+              }
+            });
+          } else if (delCb.checked) {
+            const entry = makeLegacyBucketPlanEntry(bucket, rObj.label, rObj.bytes);
+            state.planItems.set(entry.key, entry);
+            clearExclusionsForPayload(entry.payload);
+            if (buckets.length > 0 && buckets.every((b) => isLegacyBucketMarkedDelete(b.bucket))) {
+              clearLegacyBucketDeletePlans("all");
+              const allEntry = makeLegacyBucketPlanEntry("all", rows[0].label, totalBytes);
+              state.planItems.set(allEntry.key, allEntry);
+              clearExclusionsForPayload(allEntry.payload);
+            }
+            pruneRedundantManualPicks();
+          } else {
+            clearLegacyBucketDeletePlans(bucket);
+          }
+        }
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        renderLegacySidebar();
+      });
+    });
+  }
+
   async function loadSidebar() {
     const listEl = document.getElementById("sidebarList");
     const controls = document.getElementById("sidebarControls");
     const tab = state.tab;
     const chatReady = Boolean(state.overview?.chat_ready);
     updateSidebarLegend();
+
+    if (tab === "legacy") {
+      controls.classList.add("hidden");
+      renderLegacySidebar();
+      if (!state.activeView || state.activeView.kind !== "legacy_unmatched") {
+        const ov = state.overview || {};
+        selectView({
+          kind: "legacy_unmatched",
+          id: "all",
+          title: chatReady ? "全部老 QQ 未对齐媒体" : "全部老 QQ 9.x 媒体",
+          sub: `共 ${(ov.legacy_unmatched_files || 0).toLocaleString()} 个文件（${fmtBytes(ov.legacy_unmatched_bytes || 0)}）· 与新 QQ 孤儿分开管理，仅清理媒体缓存`,
+        });
+        renderLegacySidebar();
+      }
+      return;
+    }
 
     if (tab === "months") {
       controls.classList.remove("hidden");
@@ -1601,9 +1827,18 @@
       return itemMonth === p.month;
     }
     if (p.type === "orphans") {
+      if (item.source === "qq9") return false;
       const months = p.months || [];
       if (months.length && !months.includes(itemMonth)) return false;
       return item.shared_count === 0 || v?.kind === "orphan" || item._originViewKind === "orphan";
+    }
+    if (p.type === "legacy_unmatched") {
+      if (item.source !== "qq9") return false;
+      const bucket = p.bucket || "all";
+      if (bucket !== "all" && item.legacy_bucket !== bucket) return false;
+      const months = p.months || [];
+      if (months.length && !months.includes(itemMonth)) return false;
+      return item.shared_count === 0 || v?.kind === "legacy_unmatched" || item._originViewKind === "legacy_unmatched";
     }
     if (p.type === "chat") {
       const months = p.months || [];
@@ -1617,7 +1852,10 @@
     if (p.type === "month_chat") {
       if (itemMonth !== p.month) return false;
       if (p.kind === "orphan") {
-        return item.shared_count === 0;
+        return item.shared_count === 0 && item.source !== "qq9";
+      }
+      if (p.kind === "legacy_unmatched") {
+        return item.shared_count === 0 && item.source === "qq9";
       }
       const key = `${p.kind}:${p.id}`;
       const tok = `${p.month}|${key}`;
@@ -1739,6 +1977,7 @@
     state.planItems.set(entry.key, entry);
     if (state.tab === "months") renderMonthsTree();
     else if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    else if (state.tab === "legacy") renderLegacySidebar();
     syncVisibleCardSelections();
     updateSelectionDock();
     renderInspectorActions();
@@ -1758,6 +1997,7 @@
     pruneOrphanExclusions();
     if (state.tab === "months") renderMonthsTree();
     else if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    else if (state.tab === "legacy") renderLegacySidebar();
     syncVisibleCardSelections();
     updateSelectionDock();
     renderInspectorActions();
@@ -1828,10 +2068,25 @@
         key: `orphans|${mKey}|${fKey}|${variant}`,
         tag: "孤",
         tagCls: "orphan",
-        title: "孤儿未引用媒体",
+        title: "孤儿未引用媒体 (QQNT)",
         scope: `${months.length ? `${months.length} 个月` : "全部月份"} · ${folders.join(", ")} · ${variantLabel(variant)}`,
         estBytes: state.gallery.totalBytes || 0,
         payload: { type: "orphans", months, folders, variant },
+      }];
+    }
+
+    if (v.kind === "legacy_unmatched") {
+      const bucket = v.id || "all";
+      const months = state.gallery.selectedMonths === null ? [] : Array.from(state.gallery.selectedMonths);
+      const mKey = months.length ? months.slice().sort().join(",") : "ALL";
+      return [{
+        key: `legacy_unmatched|${bucket}|${mKey}|${fKey}|${variant}`,
+        tag: "旧",
+        tagCls: "legacy_unmatched",
+        title: v.title || "老 QQ 未对齐媒体",
+        scope: `${months.length ? `${months.length} 个月` : "全部月份"} · ${folders.join(", ")} · ${variantLabel(variant)}`,
+        estBytes: state.gallery.totalBytes || 0,
+        payload: { type: "legacy_unmatched", bucket, months, folders, variant },
       }];
     }
 
@@ -1949,7 +2204,8 @@
         (tp.type === "chat" && ep.kind === tp.kind && ep.id === tp.id)
         || (tp.type === "month" && ep.month === tp.month)
         || (tp.type === "month_chat" && ep.month === tp.month && ep.kind === tp.kind && ep.id === tp.id)
-        || (tp.type === "orphans");
+        || (tp.type === "orphans")
+        || (tp.type === "legacy_unmatched" && (ep.bucket === "all" || ep.bucket === tp.bucket));
       if (!sameTarget) continue;
 
       const foldersCovered = tFolders.every((f) => eFolders.includes(f));
@@ -1975,7 +2231,8 @@
           (tp.type === "chat" && ep.kind === tp.kind && ep.id === tp.id)
           || (tp.type === "month" && ep.month === tp.month)
           || (tp.type === "month_chat" && ep.month === tp.month && ep.kind === tp.kind && ep.id === tp.id)
-          || (tp.type === "orphans");
+          || (tp.type === "orphans")
+          || (tp.type === "legacy_unmatched" && (ep.bucket === tp.bucket || ep.bucket === "all"));
         if (!sameTarget) continue;
         // Shrink folders if existing entry covers extra folders outside the current filter, else remove whole entry
         const remainingFolders = (ep.folders || ALL_FOLDERS).filter((f) => !(tp.folders || []).includes(f));
@@ -1993,6 +2250,7 @@
     pruneOrphanExclusions();
     if (state.tab === "months") renderMonthsTree();
     else if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    else if (state.tab === "legacy") renderLegacySidebar();
     syncVisibleCardSelections();
     updateSelectionDock();
     renderInspectorActions();
@@ -2082,6 +2340,7 @@
         syncManualPlanEntry();
         if (state.tab === "groups" || state.tab === "friends") renderChatList();
         else if (state.tab === "months") renderMonthsTree();
+        else if (state.tab === "legacy") renderLegacySidebar();
         syncVisibleCardSelections();
         updateSelectionDock();
         renderInspectorActions();
@@ -2146,7 +2405,7 @@
     }
     dock.classList.remove("hidden");
     let estBytes = 0;
-    const typeCounts = { chat: 0, month: 0, month_chat: 0, orphans: 0, files: 0 };
+    const typeCounts = { chat: 0, month: 0, month_chat: 0, orphans: 0, legacy_unmatched: 0, files: 0 };
     state.planItems.forEach((it) => {
       estBytes += it.estBytes || 0;
       const t = it.payload?.type;
@@ -2158,6 +2417,7 @@
     if (typeCounts.month) parts.push(`${typeCounts.month} 个整月`);
     if (typeCounts.month_chat) parts.push(`${typeCounts.month_chat} 个月内会话`);
     if (typeCounts.orphans) parts.push(`${typeCounts.orphans} 项孤儿`);
+    if (typeCounts.legacy_unmatched) parts.push(`${typeCounts.legacy_unmatched} 项老QQ未对齐`);
     if (typeCounts.files) parts.push(`单选 ${typeCounts.files} 文件`);
     if (state.excludedFiles.size) parts.push(`排除保留 ${state.excludedFiles.size} 张`);
     document.getElementById("dockCount").textContent = `清理计划 · ${count} 项`;
@@ -2306,6 +2566,10 @@
       ptt: ["语音", "ptt"],
     };
     const [bLabel, bCls] = badgeMap[item.variant] || [item.folder, ""];
+    const isQQ9 = item.source === "qq9";
+    const badgeHtml = isQQ9
+      ? `${escapeHtml(bLabel)}<span class="qq9-mini-tag" title="来自老 QQ 9.x 历史目录（Image / Video / Audio）">QQ9</span>`
+      : escapeHtml(bLabel);
     const sharedBadge = item.shared_count > 1
       ? `<span class="badge-tr" title="同时被 ${item.shared_count} 个会话引用，按会话清理时自动保护">🔒 ×${item.shared_count}</span>`
       : "";
@@ -2337,6 +2601,12 @@
             <span class="media-source-name">${escapeHtml(primary.name)}</span>
             ${more}
           </div>`;
+      } else if (isQQ9) {
+        sourceHtml = `
+          <div class="media-source is-orphan" title="老 QQ 9.x 历史文件，未能匹配到现存 nt_msg.db 消息">
+            <span class="subchat-tag legacy_unmatched">旧</span>
+            <span class="media-source-name">老 QQ 未对齐</span>
+          </div>`;
       } else {
         sourceHtml = `
           <div class="media-source is-orphan" title="未被 nt_msg.db 现存消息引用（孤儿文件）">
@@ -2352,7 +2622,7 @@
           <input type="checkbox" class="card-select-cb" ${selected ? "checked" : ""} />
         </label>
         ${thumbHtml}
-        <span class="badge-tl ${bCls}">${escapeHtml(bLabel)}</span>
+        <span class="badge-tl ${bCls}${isQQ9 ? " is-qq9" : ""}">${badgeHtml}</span>
         ${sharedBadge}
       </div>
       <div class="media-foot">
@@ -2694,9 +2964,10 @@
       stage.innerHTML = `<div style="color:#fff;text-align:center"><p>${escapeHtml(item.rel)}</p><a class="btn btn-primary" href="${url}" target="_blank">下载 / 打开文件</a></div>`;
     }
 
+    const dispRel = item.rel.startsWith("__legacy__/") ? `[老QQ] ${item.rel.slice("__legacy__/".length)}` : item.rel;
     const shareTxt = item.shared_count > 1 ? ` · 🔒 被 ${item.shared_count} 个会话共用` : "";
     const extBadge = (item.real_ext || item.ext) ? ` · ${(item.real_ext || item.ext).replace(/^\./, "").toUpperCase()}` : "";
-    meta.textContent = `${item.rel} · ${fmtBytes(item.bytes)}${extBadge} · ${fmtDate(item.mtime)}${shareTxt}`;
+    meta.textContent = `${dispRel} · ${fmtBytes(item.bytes)}${extBadge} · ${fmtDate(item.mtime)}${shareTxt}`;
 
     if (state.overview?.chat_ready) {
       const srcs = item.sources || [];
@@ -2716,8 +2987,10 @@
             if (s) jumpToSourceChat(s);
           });
         });
+      } else if (item.source === "qq9") {
+        sourcesEl.innerHTML = `<span class="lb-source-label">来源：</span><span class="lb-source-chip is-static"><span class="subchat-tag legacy_unmatched">旧</span><span>老 QQ 9.x 历史文件（未在现存 nt_msg.db 中找到引用）</span></span>`;
       } else {
-        sourcesEl.innerHTML = `<span class="lb-source-label">来源：</span><span class="lb-source-chip is-static"><span class="subchat-tag orphan">孤</span><span>未被现存消息引用（孤儿文件）</span></span>`;
+        sourcesEl.innerHTML = `<span class="lb-source-label">来源：</span><span class="lb-source-chip is-static"><span class="subchat-tag orphan">孤</span><span>未被现存消息引用（QQNT 孤儿文件）</span></span>`;
       }
     } else {
       sourcesEl.classList.add("hidden");
@@ -2725,7 +2998,14 @@
     }
 
     document.getElementById("lbCopyPathBtn").onclick = () => {
-      const full = `${state.overview?.snapshot?.ntqq || document.getElementById("ntqqPathLabel").textContent}\\nt_data\\${item.rel.replaceAll("/", "\\")}`;
+      const baseNtqq = state.overview?.snapshot?.ntqq || document.getElementById("ntqqPathLabel").textContent;
+      let full = "";
+      if (item.rel.startsWith("__legacy__/")) {
+        const parentDir = baseNtqq.replace(/[\\/]nt_qq[\\/]?$/i, "");
+        full = `${parentDir}\\${item.rel.slice("__legacy__/".length).replaceAll("/", "\\")}`;
+      } else {
+        full = `${baseNtqq}\\nt_data\\${item.rel.replaceAll("/", "\\")}`;
+      }
       navigator.clipboard?.writeText(full);
       showToast("已复制文件完整路径");
     };
@@ -2841,13 +3121,17 @@
     if (!res.sample.length) {
       tbody.innerHTML = `<tr><td colspan="4" class="empty-hint">当前筛选范围内没有可删除的文件。</td></tr>`;
     } else {
-      tbody.innerHTML = res.sample.map((s) => `
+      tbody.innerHTML = res.sample.map((s) => {
+        const dispRel = s.rel.startsWith("__legacy__/") ? `[老QQ] ${s.rel.slice("__legacy__/".length)}` : s.rel;
+        const folderLabel = s.source === "qq9" ? `${s.folder} (QQ9)` : s.folder;
+        return `
         <tr>
           <td>${s.is_image ? `<img class="plan-mini-img" loading="lazy" src="/api/media?rel=${encodeURIComponent(s.rel)}&thumb=1" />` : "—"}</td>
-          <td>${escapeHtml(s.folder)}</td>
-          <td style="font-family:var(--font-mono);font-size:11px;word-break:break-all">${escapeHtml(s.rel)}</td>
+          <td>${escapeHtml(folderLabel)}</td>
+          <td style="font-family:var(--font-mono);font-size:11px;word-break:break-all">${escapeHtml(dispRel)}</td>
           <td class="num">${fmtBytes(s.bytes)}</td>
-        </tr>`).join("");
+        </tr>`;
+      }).join("");
     }
     openModal("planModal");
   }
@@ -3217,11 +3501,44 @@
     state.selectedChats.clear();
     if (state.tab === "groups" || state.tab === "friends") renderChatList();
     else if (state.tab === "months") renderMonthsTree();
+    else if (state.tab === "legacy") renderLegacySidebar();
     syncVisibleCardSelections();
     updateSelectionDock();
     renderInspectorActions();
     showToast("已清空清理计划");
   });
+
+  const legacyToggleCb = document.getElementById("legacyToggleCb");
+  if (legacyToggleCb) {
+    legacyToggleCb.addEventListener("change", async () => {
+      const enabled = legacyToggleCb.checked;
+      legacyToggleCb.disabled = true;
+      showToast(enabled ? "正在开启并扫描老 QQ 9.x 媒体..." : "正在关闭老 QQ 9.x 媒体并重建索引...");
+      try {
+        const res = await apiPost("/api/toggle-legacy", { enabled, async: true });
+        state.monthChatsCache.clear();
+        state.chatMonthsCache.clear();
+        state.planItems.clear();
+        state.pickedFiles.clear();
+        state.excludedFiles.clear();
+        state.selectedChats.clear();
+        updateSelectionDock();
+        if (res.index_progress) renderIndexProgress(res.index_progress);
+        await waitForIndexReady();
+        const ov = await apiGet("/api/overview");
+        renderOverview(ov);
+        await loadSidebar();
+        if (state.activeView) await loadGallery(false);
+        showToast(enabled ? "已纳入老 QQ 9.x 媒体" : "已切换为仅管理 QQNT 媒体");
+      } catch (err) {
+        hideIndexProgress();
+        legacyToggleCb.checked = !enabled;
+        showToast(`切换失败：${err.message}`);
+      } finally {
+        legacyToggleCb.disabled = false;
+      }
+    });
+  }
 
   document.getElementById("dockToggleCartBtn").addEventListener("click", (e) => {
     e.stopPropagation();
