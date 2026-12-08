@@ -54,7 +54,7 @@
 ## 一键安装与启动（Windows）
 
 ### 方式一：便携版单文件 EXE（最省事，免装 Python，双击即用）
-1. 前往本仓库 [Releases 页面](https://github.com/ICT-Pr1nce/qqnt-media-studio/releases/latest) 下载 **`QQNT-Media-Studio.exe`**（单文件约 17 MB，无需安装 Python）。
+1. 前往本仓库 [Releases 页面](https://github.com/iccsPr1nce/qqnt-media-studio/releases/latest) 下载 **`QQNT-Media-Studio.exe`**（单文件约 17 MB，无需安装 Python）。
 2. 将它放到任意普通目录（例如 `D:\QQMediaStudio\QQNT-Media-Studio.exe`，避免放在 `%TEMP%` 等短路径下），**直接双击运行**：
    - 自动扫描并定位本机 `Tencent Files\<QQ号>\nt_qq` 目录（多账号时会提示输入序号选择）；
    - 配置、解密快照与 `sqlcipher.exe` **自动持久化保存到用户目录 `%LOCALAPPDATA%\QQNT-Media-Studio\`**（按 QQ 账号分目录存放，绝不污染 QQ 原目录；以后升级新版 EXE 或换目录启动都会自动复用，**无需重复下载 `sqlcipher.exe` 或重新解密**）；
