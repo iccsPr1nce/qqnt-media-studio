@@ -1191,9 +1191,15 @@ class MediaState:
         def worker():
             try:
                 if not self.sqlcipher.is_file():
+                    found_sc = _discover_sqlcipher(self.sqlcipher)
+                    if found_sc is not None:
+                        self.sqlcipher = found_sc
+                        with self.lock:
+                            self.analyze_job["logs"].append(f"已检测到本机 SQLCipher CLI：{self.sqlcipher}")
+                if not self.sqlcipher.is_file():
                     dest_dir = self.sqlcipher.parent.parent if self.sqlcipher.parent.name.lower() == "bin" else self.sqlcipher.parent
                     with self.lock:
-                        self.analyze_job["logs"].append(f"首次使用按群/好友分析：正在从 MSYS2 自动下载 SQLCipher CLI 到 {dest_dir} ...")
+                        self.analyze_job["logs"].append(f"本机未检测到 sqlcipher.exe，正在从 MSYS2 自动下载到 {dest_dir} ...")
                     fproc = subprocess.Popen(
                         _fetch_sqlcipher_cmd(dest_dir),
                         stdout=subprocess.PIPE,
@@ -2672,8 +2678,45 @@ def _discover_ntqq_dirs() -> list[Path]:
     return found
 
 
+def _discover_sqlcipher(preferred: Path | None = None) -> Path | None:
+    """Locate an existing sqlcipher.exe on the machine before falling back to auto-download."""
+    candidates: list[Path] = []
+    if preferred is not None:
+        candidates.append(preferred)
+    candidates.extend([
+        APP_DIR / "sqlcipher" / "bin" / "sqlcipher.exe",
+        APP_DIR / "sqlcipher.exe",
+        APP_DIR.parent / "sqlcipher" / "bin" / "sqlcipher.exe",
+    ])
+    for name in ("sqlcipher", "sqlcipher.exe"):
+        found = shutil.which(name)
+        if found:
+            candidates.append(Path(found))
+    candidates.extend([
+        Path(r"C:\tools\sqlcipher\bin\sqlcipher.exe"),
+        Path(r"D:\tools\sqlcipher\bin\sqlcipher.exe"),
+        Path(r"C:\msys64\mingw64\bin\sqlcipher.exe"),
+        Path(r"C:\msys64\ucrt64\bin\sqlcipher.exe"),
+        Path.home() / "scoop" / "shims" / "sqlcipher.exe",
+    ])
+    seen: set[str] = set()
+    for p in candidates:
+        try:
+            key = str(p).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            if p.is_file():
+                return p.resolve()
+        except OSError:
+            continue
+    return None
+
+
 def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
     cfg_path = APP_DIR / "local.config.json"
+    if not cfg_path.is_file() and APP_DIR.name.lower() == "dist" and (APP_DIR.parent / "local.config.json").is_file():
+        cfg_path = APP_DIR.parent / "local.config.json"
     cfg: dict = {}
     if cfg_path.is_file():
         try:
@@ -2682,7 +2725,12 @@ def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
             cfg = {}
 
     work: Path = args.work or (Path(cfg["work"]) if cfg.get("work") else APP_DIR / "work")
-    sqlcipher: Path = args.sqlcipher or (APP_DIR / "sqlcipher" / "bin" / "sqlcipher.exe")
+    if args.sqlcipher is not None:
+        sqlcipher: Path = args.sqlcipher
+    else:
+        cfg_sc = Path(cfg["sqlcipher"]) if cfg.get("sqlcipher") else None
+        detected_sc = _discover_sqlcipher(cfg_sc)
+        sqlcipher = detected_sc if detected_sc is not None else (APP_DIR / "sqlcipher" / "bin" / "sqlcipher.exe")
     ntqq: Path | None = args.ntqq
     if ntqq is None and cfg.get("ntqq") and Path(cfg["ntqq"]).is_dir():
         ntqq = Path(cfg["ntqq"])
@@ -2764,6 +2812,7 @@ def main():
     print(f"QQNT Media Studio listening on {url}", flush=True)
     print(f"NTQQ data : {state.ntqq}", flush=True)
     print(f"Work dir  : {state.work}", flush=True)
+    print(f"SQLCipher : {state.sqlcipher} ({'已就绪' if state.sqlcipher.is_file() else '首次解锁时自动下载'})", flush=True)
     print("Press Ctrl+C to stop (or close this window).", flush=True)
 
     # Warm disk + chat index in background with live progress reporting
