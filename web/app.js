@@ -457,14 +457,28 @@
     txt.textContent = running ? "QQ 运行中（分析/清理前需退出）" : "QQ 已退出 · 可安全操作";
     document.getElementById("analyzeQqWarn").classList.toggle("hidden", !running);
     document.getElementById("planQqWarn").classList.toggle("hidden", !running);
+    document.getElementById("dedupQqWarn")?.classList.toggle("hidden", !running);
+    const applyDedupBtn = document.getElementById("applyDedupBtn");
+    if (applyDedupBtn && running) applyDedupBtn.disabled = true;
   }
 
   function renderOverview(ov) {
     state.overview = ov;
     updateQqStatus(Boolean(ov.qq_running));
 
-    document.getElementById("totalBytesLabel").textContent = fmtBytes(ov.total_bytes);
-    document.getElementById("totalFilesLabel").textContent = `${(ov.total_files || 0).toLocaleString()} 个媒体文件`;
+    const physBytes = typeof ov.physical_bytes === "number" ? ov.physical_bytes : ov.total_bytes;
+    const hlSaved = ov.hardlink_saved_bytes || 0;
+    document.getElementById("totalBytesLabel").textContent = fmtBytes(hlSaved > 0 ? physBytes : ov.total_bytes);
+    document.getElementById("totalFilesLabel").textContent = hlSaved > 0
+      ? `${(ov.total_files || 0).toLocaleString()} 个媒体文件（逻辑 ${fmtBytes(ov.total_bytes)}）`
+      : `${(ov.total_files || 0).toLocaleString()} 个媒体文件`;
+    const hlPill = document.getElementById("hardlinkSavedPill");
+    if (hlPill) {
+      hlPill.classList.toggle("hidden", hlSaved <= 0);
+      if (hlSaved > 0) {
+        hlPill.textContent = `硬链接已无损省 ${fmtBytes(hlSaved)}`;
+      }
+    }
     document.getElementById("kpiOri").textContent = fmtBytes(ov.pic_breakdown?.ori_bytes || 0);
     document.getElementById("kpiThumb").textContent = fmtBytes(ov.pic_breakdown?.thumb_bytes || 0);
 
@@ -3662,6 +3676,171 @@
     showToast("已恢复默认预览设置");
   });
 
+  /* ==================== Lossless NTFS Hardlink Deduplication Modal ==================== */
+  let dedupTimer = null;
+  let dedupPlanDigest = "";
+
+  function fmtDedupRel(rel) {
+    return String(rel || "").startsWith("__legacy__/") ? `[老QQ] ${rel.slice("__legacy__/".length)}` : rel;
+  }
+
+  function renderDedupState(d) {
+    const progBox = document.getElementById("dedupProgressBox");
+    const errBox = document.getElementById("dedupErrorBox");
+    const okBox = document.getElementById("dedupSuccessBox");
+    const resWrap = document.getElementById("dedupResultsWrap");
+    const scanBtn = document.getElementById("startDedupScanBtn");
+    const applyBtn = document.getElementById("applyDedupBtn");
+
+    if (typeof d.qq_running === "boolean") updateQqStatus(d.qq_running);
+    const phase = d.phase || "idle";
+    const busy = phase === "scanning" || phase === "applying";
+    scanBtn.disabled = busy;
+
+    if (busy) {
+      progBox.classList.remove("hidden");
+      const pct = Math.max(0, Math.min(100, Number(d.percent || 0)));
+      const elapsed = Number(d.elapsed_sec || 0);
+      document.getElementById("dedupProgressStage").textContent = d.stage_label || "正在处理...";
+      document.getElementById("dedupProgressPct").textContent = `${pct.toFixed(0)}%${elapsed > 0 ? ` · ${elapsed.toFixed(1)}s` : ""}`;
+      document.getElementById("dedupProgressFill").style.width = `${Math.max(2, pct).toFixed(1)}%`;
+      document.getElementById("dedupProgressDetail").textContent = d.detail || "";
+    } else {
+      progBox.classList.add("hidden");
+    }
+
+    if (phase === "error" && d.error) {
+      errBox.textContent = d.error;
+      errBox.classList.remove("hidden");
+    } else {
+      errBox.classList.add("hidden");
+    }
+
+    if (phase === "done" && d.result) {
+      const r = d.result;
+      const skipTxt = (r.skipped_changed || r.skipped_locked)
+        ? `（跳过已变化 ${r.skipped_changed || 0} / 占用 ${r.skipped_locked || 0}）`
+        : "";
+      okBox.textContent = `无损去重完成！已通过 NTFS 硬链接合并 ${r.merged_files.toLocaleString()} 份副本，释放 ${fmtBytes(r.freed_bytes)} 硬盘空间${skipTxt}。审计日志：${r.log_path}`;
+      okBox.classList.remove("hidden");
+      dedupPlanDigest = "";
+      applyBtn.disabled = true;
+    } else {
+      okBox.classList.add("hidden");
+    }
+
+    if (d.summary && (phase === "ready" || phase === "applying" || phase === "done")) {
+      resWrap.classList.remove("hidden");
+      const s = d.summary;
+      document.getElementById("dedupStats").innerHTML = `
+        <div class="stat-tile"><span>可无损释放空间</span><strong style="color:var(--success)">${fmtBytes(s.saveable_bytes || 0)}</strong></div>
+        <div class="stat-tile"><span>完全相同文件组</span><strong>${(s.groups_count || 0).toLocaleString()} 组</strong></div>
+        <div class="stat-tile"><span>可合并冗余副本</span><strong>${(s.redundant_copies || 0).toLocaleString()} 份</strong></div>
+        <div class="stat-tile"><span>当前硬链接已省</span><strong>${fmtBytes(s.already_saved_bytes || 0)}</strong></div>`;
+
+      const byF = s.by_folder || {};
+      const fParts = Object.entries(byF)
+        .filter(([, v]) => v.bytes > 0)
+        .sort((a, b) => b[1].bytes - a[1].bytes)
+        .map(([k, v]) => `${k} ${fmtBytes(v.bytes)}`);
+      document.getElementById("dedupFolderSummary").textContent = fParts.length ? `各目录可省：${fParts.join(" · ")}` : "";
+
+      const groups = d.sample_groups || [];
+      const tbody = document.getElementById("dedupTableBody");
+      if (!groups.length) {
+        tbody.innerHTML = `<tr><td colspan="4" class="empty-hint">未发现可进一步硬链接合并的重复文件（已全部最优或无重复）。</td></tr>`;
+      } else {
+        tbody.innerHTML = groups.map((g) => {
+          const dupsHtml = (g.sample_dups || []).map((r) => `<div>↳ ${escapeHtml(fmtDedupRel(r))}</div>`).join("");
+          const moreCnt = Math.max(0, (g.redundant_copies || 0) - (g.sample_dups || []).length);
+          const moreHtml = moreCnt > 0 ? `<div>… 另有 ${moreCnt} 份相同副本</div>` : "";
+          return `
+            <tr>
+              <td>${g.is_image ? `<img class="plan-mini-img" loading="lazy" src="/api/media?rel=${encodeURIComponent(g.keep_rel)}&thumb=1" />` : `<span style="font-size:11px;color:var(--text-3)">${escapeHtml(g.folder)}</span>`}</td>
+              <td style="white-space:nowrap;font-variant-numeric:tabular-nums"><strong>${g.distinct_inodes} 份</strong> × ${fmtBytes(g.bytes)}<div style="font-size:10.5px;color:var(--text-3)">共 ${g.copies} 路径</div></td>
+              <td>
+                <div class="dedup-path-keep"><span class="dedup-badge-keep">主本</span>${escapeHtml(fmtDedupRel(g.keep_rel))}</div>
+                <div class="dedup-path-dups">${dupsHtml}${moreHtml}</div>
+              </td>
+              <td class="num" style="color:var(--success);font-weight:600">${fmtBytes(g.wasted_bytes)}</td>
+            </tr>`;
+        }).join("");
+      }
+
+      if (phase === "ready") {
+        dedupPlanDigest = d.plan_digest || "";
+        applyBtn.disabled = !(dedupPlanDigest && (s.redundant_copies || 0) > 0 && !state.qqRunning);
+      } else {
+        applyBtn.disabled = true;
+      }
+    } else if (phase === "idle") {
+      resWrap.classList.add("hidden");
+      dedupPlanDigest = "";
+      applyBtn.disabled = true;
+    }
+  }
+
+  async function pollDedupStatus(refreshOnDone = false) {
+    clearTimeout(dedupTimer);
+    try {
+      const d = await apiGet("/api/dedup/status");
+      renderDedupState(d);
+      if (d.phase === "scanning" || d.phase === "applying") {
+        dedupTimer = setTimeout(() => pollDedupStatus(refreshOnDone || d.phase === "applying"), 350);
+      } else if (d.phase === "done" && refreshOnDone) {
+        showToast(`无损释放 ${fmtBytes(d.result?.freed_bytes || 0)}，正在刷新空间总览...`);
+        state.monthChatsCache.clear();
+        state.chatMonthsCache.clear();
+        await waitForIndexReady();
+        const ov = await apiGet("/api/overview");
+        renderOverview(ov);
+        await loadSidebar();
+      }
+    } catch (err) {
+      showToast(`读取去重状态失败：${err.message}`);
+    }
+  }
+
+  document.getElementById("openDedupBtn").addEventListener("click", async () => {
+    const scopeSel = document.getElementById("dedupScopeSelect");
+    const hasLegacy = Boolean(state.overview?.legacy_detected && state.overview?.include_legacy);
+    if (scopeSel) {
+      scopeSel.value = hasLegacy ? "all" : "nt";
+    }
+    openModal("dedupModal");
+    await pollDedupStatus(false);
+  });
+
+  document.getElementById("startDedupScanBtn").addEventListener("click", async () => {
+    const scope = document.getElementById("dedupScopeSelect").value;
+    const folders = Array.from(document.querySelectorAll("#dedupFolderChecks input:checked")).map((cb) => cb.value);
+    if (!folders.length) {
+      showToast("请至少勾选一个媒体目录");
+      return;
+    }
+    try {
+      await apiPost("/api/dedup/scan", { scope, folders, min_bytes: 4096 });
+      pollDedupStatus(false);
+    } catch (err) {
+      showToast(`启动扫描失败：${err.message}`);
+    }
+  });
+
+  document.getElementById("applyDedupBtn").addEventListener("click", async () => {
+    if (!dedupPlanDigest) {
+      showToast("请先完成 SHA-256 扫描预览");
+      return;
+    }
+    try {
+      await apiPost("/api/dedup/apply", { confirm: true, plan_digest: dedupPlanDigest });
+      pollDedupStatus(true);
+    } catch (err) {
+      const errBox = document.getElementById("dedupErrorBox");
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+    }
+  });
+
   document.getElementById("openAnalyzeBtn").addEventListener("click", () => openModal("analyzeModal"));
   document.getElementById("startAnalyzeBtn").addEventListener("click", runAnalyze);
   document.getElementById("generatePlanBtn").addEventListener("click", openPlanPreview);
@@ -3744,6 +3923,7 @@
       closeModal("analyzeModal");
       closeModal("planModal");
       closeModal("settingsModal");
+      closeModal("dedupModal");
     }
   });
 

@@ -315,6 +315,23 @@ class MediaState:
             "finished_at": None,
         }
 
+        # Background NTFS Hardlink Deduplication state
+        self._dedup_lock = threading.Lock()
+        self.dedup_plan: dict | None = None
+        self.dedup_job: dict = {
+            "phase": "idle",  # idle | scanning | ready | applying | done | error
+            "percent": 0.0,
+            "stage_label": "",
+            "detail": "",
+            "error": None,
+            "summary": None,
+            "sample_groups": [],
+            "plan_digest": "",
+            "result": None,
+            "started_at": 0.0,
+            "elapsed_sec": 0.0,
+        }
+
     def _detect_legacy_dirs(self) -> bool:
         try:
             if is_reparse(self.legacy_root.lstat()):
@@ -832,6 +849,33 @@ class MediaState:
 
             total_bytes = sum(v["bytes"] for v in cat_stats.values())
             total_files = sum(v["files"] for v in cat_stats.values())
+            hardlink_saved_bytes = 0
+            hardlink_merged_files = 0
+            # On Windows, DirEntry.stat() does not populate st_ino; only probe lstat on size-colliding files
+            # once hardlink deduplication has been used in this workspace (zero startup overhead otherwise).
+            if (self.work / "dedup-hardlink.csv").is_file():
+                by_sz_probe: dict[int, list[dict]] = defaultdict(list)
+                for item in all_files:
+                    if item["bytes"] >= 4096:
+                        by_sz_probe[item["bytes"]].append(item)
+                for sz, grp in by_sz_probe.items():
+                    if len(grp) < 2:
+                        continue
+                    seen_keys: set[tuple[int, int]] = set()
+                    for item in grp:
+                        try:
+                            full_p, _, _ = self.resolve_rel_path(item["rel"], strict=False)
+                            lst = full_p.lstat()
+                            if lst.st_ino:
+                                key = (lst.st_dev, lst.st_ino)
+                                if key in seen_keys:
+                                    hardlink_saved_bytes += sz
+                                    hardlink_merged_files += 1
+                                else:
+                                    seen_keys.add(key)
+                        except (OSError, ValueError):
+                            continue
+            physical_bytes = max(0, total_bytes - hardlink_saved_bytes)
             months_sorted = sorted(
                 month_stats.values(),
                 key=lambda x: (x["month"] != "未分月", x["month"]),
@@ -846,6 +890,9 @@ class MediaState:
                 self.legacy_unmatched_files = legacy_all_files
                 self.disk_summary = {
                     "total_bytes": total_bytes,
+                    "physical_bytes": physical_bytes,
+                    "hardlink_saved_bytes": hardlink_saved_bytes,
+                    "hardlink_merged_files": hardlink_merged_files,
                     "total_files": total_files,
                     "nt_total_bytes": nt_total_bytes,
                     "nt_total_files": nt_total_files,
@@ -2269,6 +2316,461 @@ class MediaState:
             "output": res.stdout.strip(),
         }
 
+    def _set_dedup_progress(self, **kwargs):
+        with self._dedup_lock:
+            self.dedup_job.update(kwargs)
+            started = self.dedup_job.get("started_at") or 0.0
+            if started > 0:
+                self.dedup_job["elapsed_sec"] = round(max(0.0, time.time() - started), 1)
+
+    def get_dedup_status(self) -> dict:
+        with self._dedup_lock:
+            out = dict(self.dedup_job)
+            started = out.get("started_at") or 0.0
+            if out["phase"] in ("scanning", "applying") and started > 0:
+                out["elapsed_sec"] = round(max(0.0, time.time() - started), 1)
+            return out
+
+    def start_dedup_scan(self, scope: str = "all", folders: list[str] | None = None, min_bytes: int = 4096) -> dict:
+        with self._dedup_lock:
+            if self.dedup_job.get("phase") in ("scanning", "applying"):
+                return {"ok": False, "error": "去重扫描或合并任务正在运行中，请稍候。"}
+            self.dedup_plan = None
+            self.dedup_job = {
+                "phase": "scanning",
+                "percent": 1.0,
+                "stage_label": "阶段 1/3 · 正在按文件大小筛选重复候选...",
+                "detail": "正在准备磁盘媒体索引...",
+                "error": None,
+                "summary": None,
+                "sample_groups": [],
+                "plan_digest": "",
+                "result": None,
+                "started_at": time.time(),
+                "elapsed_sec": 0.0,
+            }
+
+        valid_folders = {f for f in (folders or ALL_FOLDERS) if f in ALL_FOLDERS} or set(ALL_FOLDERS)
+        scope_clean = "nt" if scope == "nt" else "all"
+        min_b = max(1, int(min_bytes or 4096))
+
+        def _worker():
+            try:
+                self.ensure_disk_index()
+                with self.lock:
+                    snapshot_files = list(self.all_files)
+                    already_saved = int(self.disk_summary.get("hardlink_saved_bytes", 0))
+                    already_merged = int(self.disk_summary.get("hardlink_merged_files", 0))
+
+                # 1. Group by exact file size first, then resolve real Windows lstat (dev, ino, mtime_ns)
+                by_sz_raw: dict[int, list[dict]] = defaultdict(list)
+                considered_files = 0
+                for e in snapshot_files:
+                    if scope_clean == "nt" and e.get("source", "nt") != "nt":
+                        continue
+                    if e["folder"] not in valid_folders:
+                        continue
+                    sz = e["bytes"]
+                    if sz < min_b:
+                        continue
+                    considered_files += 1
+                    by_sz_raw[sz].append(e)
+
+                # Resolve real lstat() only on size-colliding groups so we get accurate Windows (st_dev, st_ino)
+                by_dev_size: dict[tuple[int, int], list[tuple[dict, Path, os.stat_result]]] = defaultdict(list)
+                already_saved_live = 0
+                already_merged_live = 0
+                raw_colliding_files = sum(len(v) for v in by_sz_raw.values() if len(v) >= 2)
+                stat_done = 0
+                for sz, items in by_sz_raw.items():
+                    if len(items) < 2:
+                        continue
+                    seen_ino_sz: set[tuple[int, int]] = set()
+                    for e in items:
+                        stat_done += 1
+                        try:
+                            full, _, _ = self.resolve_rel_path(e["rel"], strict=False)
+                            lst = full.lstat()
+                            if is_reparse(lst) or not stat.S_ISREG(lst.st_mode) or lst.st_size != sz or not lst.st_ino:
+                                continue
+                            key_di = (lst.st_dev, lst.st_ino)
+                            if key_di in seen_ino_sz:
+                                already_saved_live += sz
+                                already_merged_live += 1
+                            else:
+                                seen_ino_sz.add(key_di)
+                            by_dev_size[(lst.st_dev, sz)].append((e, full, lst))
+                        except (OSError, ValueError):
+                            continue
+                        if stat_done % 1000 == 0 and raw_colliding_files > 0:
+                            pct = 1.0 + 7.0 * (stat_done / raw_colliding_files)
+                            self._set_dedup_progress(
+                                percent=round(min(8.0, pct), 1),
+                                detail=f"读取文件元数据 {stat_done:,} / {raw_colliding_files:,}...",
+                            )
+
+                already_saved = max(already_saved, already_saved_live)
+                already_merged = max(already_merged, already_merged_live)
+
+                size_candidates: list[tuple[int, int, list[tuple[dict, Path, os.stat_result]]]] = []
+                total_quick_files = 0
+                for (dev, sz), entries in by_dev_size.items():
+                    if len({x[2].st_ino for x in entries}) >= 2:
+                        size_candidates.append((dev, sz, entries))
+                        total_quick_files += len(entries)
+
+                self._set_dedup_progress(
+                    percent=8.0,
+                    stage_label="阶段 2/3 · 头尾 8KB 快速哈希预筛...",
+                    detail=f"共 {considered_files:,} 个文件，筛选出 {len(size_candidates):,} 组同大小候选（{total_quick_files:,} 个文件）",
+                )
+
+                # 2. Quick 8KB head+tail blake2b hash
+                by_quick: dict[tuple[int, int, bytes], list[tuple[dict, Path, os.stat_result]]] = defaultdict(list)
+                done_quick = 0
+                total_quick_safe = max(1, total_quick_files)
+                for dev, sz, entries in size_candidates:
+                    inode_quick: dict[int, bytes | None] = {}
+                    for e, full, lst in entries:
+                        done_quick += 1
+                        ino = lst.st_ino
+                        if ino in inode_quick:
+                            qh = inode_quick[ino]
+                        else:
+                            try:
+                                with full.open("rb") as f:
+                                    head = f.read(8192)
+                                    tail = b""
+                                    if sz > 16384:
+                                        f.seek(sz - 8192)
+                                        tail = f.read(8192)
+                                qh = hashlib.blake2b(head + tail, digest_size=16).digest()
+                            except OSError:
+                                qh = None
+                            inode_quick[ino] = qh
+                        if qh is not None:
+                            by_quick[(dev, sz, qh)].append((e, full, lst))
+                        if done_quick % 600 == 0:
+                            pct = 8.0 + 38.0 * (done_quick / total_quick_safe)
+                            self._set_dedup_progress(
+                                percent=round(min(46.0, pct), 1),
+                                detail=f"快速预筛 {done_quick:,} / {total_quick_files:,} 个候选文件...",
+                            )
+
+                quick_candidates: list[tuple[int, int, list[tuple[dict, Path, os.stat_result]]]] = []
+                total_sha_files = 0
+                for (dev, sz, _qh), entries in by_quick.items():
+                    if len({x[2].st_ino for x in entries}) >= 2:
+                        quick_candidates.append((dev, sz, entries))
+                        total_sha_files += len(entries)
+
+                self._set_dedup_progress(
+                    percent=48.0,
+                    stage_label="阶段 3/3 · 全文件 SHA-256 逐字节精确校验...",
+                    detail=f"共有 {len(quick_candidates):,} 组（{total_sha_files:,} 个文件）通过预筛，正在逐字节校验 SHA-256...",
+                )
+
+                # 3. Full SHA-256 verification (100% byte-identical guarantee!)
+                by_sha: dict[tuple[int, int, str], list[tuple[dict, Path, os.stat_result]]] = defaultdict(list)
+                done_sha = 0
+                hashed_bytes = 0
+                total_sha_safe = max(1, total_sha_files)
+                for dev, sz, entries in quick_candidates:
+                    inode_sha: dict[int, str | None] = {}
+                    for e, full, lst in entries:
+                        done_sha += 1
+                        ino = lst.st_ino
+                        if ino in inode_sha:
+                            dig = inode_sha[ino]
+                        else:
+                            try:
+                                h = hashlib.sha256()
+                                with full.open("rb") as f:
+                                    while True:
+                                        chunk = f.read(262144)
+                                        if not chunk:
+                                            break
+                                        h.update(chunk)
+                                dig = h.hexdigest()
+                                hashed_bytes += sz
+                            except OSError:
+                                dig = None
+                            inode_sha[ino] = dig
+                        if dig is not None:
+                            by_sha[(dev, sz, dig)].append((e, full, lst))
+                        if done_sha % 200 == 0:
+                            pct = 48.0 + 47.0 * (done_sha / total_sha_safe)
+                            self._set_dedup_progress(
+                                percent=round(min(95.0, pct), 1),
+                                detail=f"SHA-256 校验 {done_sha:,} / {total_sha_files:,} 个文件（已读 {hashed_bytes / (1024**3):.2f} GB）...",
+                            )
+
+                # 4. Build verified hardlink plan (respecting NTFS 1,023 links/inode limit)
+                plan_pairs: list[dict] = []
+                group_records: list[dict] = []
+                by_folder_waste = defaultdict(lambda: {"copies": 0, "bytes": 0})
+                total_waste_bytes = 0
+                total_redundant_copies = 0
+                total_groups = 0
+
+                def _keep_priority(item_t: tuple[dict, Path, os.stat_result]) -> tuple:
+                    e = item_t[0]
+                    return (
+                        0 if e.get("source", "nt") == "nt" else 1,
+                        0 if e.get("variant") in ("ori", "video", "emoji", "file", "ptt") else 1,
+                        e["mtime"],
+                        e["rel"],
+                    )
+
+                for (dev, sz, dig), entries in by_sha.items():
+                    by_ino: dict[int, list[tuple[dict, Path, os.stat_result]]] = defaultdict(list)
+                    for ent in entries:
+                        by_ino[ent[2].st_ino].append(ent)
+                    if len(by_ino) < 2:
+                        continue
+
+                    ino_clusters = sorted(
+                        by_ino.values(),
+                        key=lambda cl: (-len(cl), min(_keep_priority(p) for p in cl)),
+                    )
+                    keep_cluster = ino_clusters[0]
+                    keep_e, keep_path, keep_lst = min(keep_cluster, key=_keep_priority)
+                    keep_ver = file_version(keep_lst)
+
+                    dup_clusters = ino_clusters[1:]
+                    group_dups: list[dict] = []
+                    cur_keep_e, cur_keep_path, cur_keep_ver = keep_e, keep_path, keep_ver
+                    cur_links = len(keep_cluster)
+
+                    for cl in dup_clusters:
+                        if cur_links + len(cl) > 900:
+                            cur_keep_e, cur_keep_path, cur_keep_lst = min(cl, key=_keep_priority)
+                            cur_keep_ver = file_version(cur_keep_lst)
+                            cur_links = len(cl)
+                            continue
+                        cur_links += len(cl)
+                        total_waste_bytes += sz
+                        first_e = cl[0][0]
+                        by_folder_waste[first_e["folder"]]["bytes"] += sz
+                        for dup_e, dup_path, dup_lst in cl:
+                            total_redundant_copies += 1
+                            by_folder_waste[dup_e["folder"]]["copies"] += 1
+                            rec = {
+                                "dup_rel": dup_e["rel"],
+                                "dup_path": str(dup_path),
+                                "dup_ver": file_version(dup_lst),
+                                "keep_rel": cur_keep_e["rel"],
+                                "keep_path": str(cur_keep_path),
+                                "keep_ver": cur_keep_ver,
+                                "bytes": sz,
+                                "sha256": dig,
+                                "folder": dup_e["folder"],
+                            }
+                            plan_pairs.append(rec)
+                            group_dups.append(dup_e)
+
+                    if group_dups:
+                        total_groups += 1
+                        wasted_here = sz * (len(ino_clusters) - 1)
+                        group_records.append({
+                            "sha256": dig[:12],
+                            "bytes": sz,
+                            "copies": len(entries),
+                            "distinct_inodes": len(ino_clusters),
+                            "redundant_copies": len(group_dups),
+                            "wasted_bytes": wasted_here,
+                            "keep_rel": keep_e["rel"],
+                            "folder": keep_e["folder"],
+                            "media_kind": keep_e["media_kind"],
+                            "is_image": keep_e["media_kind"] == "image",
+                            "sample_dups": [d["rel"] for d in group_dups[:6]],
+                        })
+
+                group_records.sort(key=lambda g: (-g["wasted_bytes"], -g["copies"]))
+                digest_src = "\n".join(
+                    f"{p['dup_rel']}|{p['keep_rel']}|{p['bytes']}|{p['sha256']}"
+                    for p in plan_pairs
+                )
+                plan_digest = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()
+
+                summary = {
+                    "scope": scope_clean,
+                    "folders": sorted(valid_folders),
+                    "min_bytes": min_b,
+                    "groups_count": total_groups,
+                    "redundant_copies": total_redundant_copies,
+                    "saveable_bytes": total_waste_bytes,
+                    "already_saved_bytes": already_saved,
+                    "already_merged_files": already_merged,
+                    "by_folder": dict(by_folder_waste),
+                }
+
+                with self._dedup_lock:
+                    self.dedup_plan = {
+                        "digest": plan_digest,
+                        "pairs": plan_pairs,
+                        "summary": summary,
+                    }
+                self._set_dedup_progress(
+                    phase="ready",
+                    percent=100.0,
+                    stage_label="SHA-256 精确校验完成",
+                    detail=f"发现 {total_groups:,} 组完全相同文件（{total_redundant_copies:,} 份冗余副本），可无损释放 {total_waste_bytes / (1024**3):.2f} GB",
+                    summary=summary,
+                    sample_groups=group_records[:60],
+                    plan_digest=plan_digest,
+                    error=None,
+                )
+            except Exception as exc:
+                self._set_dedup_progress(
+                    phase="error",
+                    stage_label="重复文件扫描失败",
+                    error=str(exc),
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+        return {"ok": True}
+
+    def start_dedup_apply(self, plan_digest: str) -> dict:
+        if check_qq_running():
+            return {"ok": False, "error": "检测到 QQ 正在运行，执行 NTFS 硬链接无损合并前请先从托盘彻底退出 QQ。"}
+        with self._dedup_lock:
+            if self.dedup_job.get("phase") in ("scanning", "applying"):
+                return {"ok": False, "error": "已有去重任务正在运行中，请稍候。"}
+            plan = self.dedup_plan
+            if not plan or not plan.get("pairs"):
+                return {"ok": False, "error": "未找到待执行的去重预览计划，请先扫描。"}
+            if not plan_digest or plan.get("digest") != plan_digest:
+                return {"ok": False, "error": "去重计划已过期或不匹配，请重新扫描预览。"}
+            pairs = list(plan["pairs"])
+            self.dedup_job.update({
+                "phase": "applying",
+                "percent": 1.0,
+                "stage_label": "正在执行 NTFS 硬链接无损合并...",
+                "detail": f"准备合并 {len(pairs):,} 份冗余副本（原子替换，零数据丢失风险）...",
+                "error": None,
+                "result": None,
+                "started_at": time.time(),
+                "elapsed_sec": 0.0,
+            })
+
+        def _apply_worker():
+            merged_files = 0
+            freed_bytes = 0
+            skipped_changed = 0
+            skipped_locked = 0
+            merged_inodes: set[tuple[int, int]] = set()
+            log_path = self.work / "dedup-hardlink.csv"
+            total_pairs = max(1, len(pairs))
+            try:
+                self.work.mkdir(parents=True, exist_ok=True)
+                with log_path.open("w", encoding="utf-8-sig", newline="") as out_f:
+                    writer = csv.writer(out_f)
+                    writer.writerow(("status", "dup_path", "keep_path", "bytes", "sha256"))
+
+                    for idx, rec in enumerate(pairs, 1):
+                        if idx % 200 == 0 or idx == len(pairs):
+                            pct = round(1.0 + 96.0 * (idx / total_pairs), 1)
+                            self._set_dedup_progress(
+                                percent=min(97.0, pct),
+                                detail=f"已无损合并 {merged_files:,} / {len(pairs):,} 份 · 释放 {freed_bytes / (1024**3):.2f} GB",
+                            )
+
+                        try:
+                            keep_p, keep_root, _ = self.resolve_rel_path(rec["keep_rel"], strict=True)
+                            dup_p, dup_root, _ = self.resolve_rel_path(rec["dup_rel"], strict=True)
+                        except (ValueError, FileNotFoundError):
+                            skipped_changed += 1
+                            continue
+
+                        # Reparse-point safety check on full path chain
+                        try:
+                            keep_parts = keep_p.relative_to(keep_root).parts
+                            dup_parts = dup_p.relative_to(dup_root).parts
+                            if any(is_reparse(d.lstat()) for d in (keep_root, *reversed(keep_p.parents[: len(keep_parts) - 1]))):
+                                skipped_changed += 1
+                                continue
+                            if any(is_reparse(d.lstat()) for d in (dup_root, *reversed(dup_p.parents[: len(dup_parts) - 1]))):
+                                skipped_changed += 1
+                                continue
+                            keep_st = keep_p.lstat()
+                            dup_st = dup_p.lstat()
+                        except OSError:
+                            skipped_changed += 1
+                            continue
+
+                        if (
+                            is_reparse(keep_st) or not stat.S_ISREG(keep_st.st_mode)
+                            or is_reparse(dup_st) or not stat.S_ISREG(dup_st.st_mode)
+                        ):
+                            skipped_changed += 1
+                            continue
+                        if file_version(keep_st) != rec["keep_ver"] or file_version(dup_st) != rec["dup_ver"]:
+                            skipped_changed += 1
+                            continue
+                        if keep_st.st_dev != dup_st.st_dev or keep_st.st_ino == dup_st.st_ino:
+                            skipped_changed += 1
+                            continue
+
+                        tmp_link = dup_p.parent / f".qqnt_hl_{secrets.token_hex(6)}.tmp"
+                        try:
+                            os.link(keep_p, tmp_link)
+                        except OSError as exc:
+                            tmp_link.unlink(missing_ok=True)
+                            # On first failure, check if filesystem doesn't support hardlinks (FAT32/exFAT)
+                            winerr = getattr(exc, "winerror", None)
+                            if merged_files == 0 and winerr in (1, 50, 1142, 17):
+                                raise ValueError(f"当前磁盘分区不支持 NTFS 硬链接（错误码 {winerr}），未改动任何文件。") from exc
+                            skipped_locked += 1
+                            writer.writerow(("skip_link_err", str(dup_p), str(keep_p), rec["bytes"], rec["sha256"]))
+                            continue
+
+                        try:
+                            os.replace(tmp_link, dup_p)
+                        except OSError:
+                            tmp_link.unlink(missing_ok=True)
+                            skipped_locked += 1
+                            writer.writerow(("skip_replace_err", str(dup_p), str(keep_p), rec["bytes"], rec["sha256"]))
+                            continue
+
+                        merged_files += 1
+                        old_ino_key = (dup_st.st_dev, dup_st.st_ino)
+                        if old_ino_key not in merged_inodes:
+                            merged_inodes.add(old_ino_key)
+                            freed_bytes += rec["bytes"]
+                        writer.writerow(("linked", str(dup_p), str(keep_p), rec["bytes"], rec["sha256"]))
+
+                with self._dedup_lock:
+                    self.dedup_plan = None
+                self.invalidate()
+                self.start_warmup_async()
+
+                res = {
+                    "ok": True,
+                    "merged_files": merged_files,
+                    "freed_bytes": freed_bytes,
+                    "skipped_changed": skipped_changed,
+                    "skipped_locked": skipped_locked,
+                    "log_path": str(log_path),
+                }
+                self._set_dedup_progress(
+                    phase="done",
+                    percent=100.0,
+                    stage_label="NTFS 硬链接无损合并完成",
+                    detail=f"成功合并 {merged_files:,} 份副本，无损释放 {freed_bytes / (1024**3):.2f} GB（跳过变化 {skipped_changed} / 占用 {skipped_locked}）",
+                    result=res,
+                    error=None,
+                )
+            except Exception as exc:
+                self._set_dedup_progress(
+                    phase="error",
+                    stage_label="硬链接合并中止",
+                    error=str(exc),
+                )
+
+        threading.Thread(target=_apply_worker, daemon=True).start()
+        return {"ok": True}
+
 
 class _ThumbCache:
     """Bounded thread-safe LRU cache for thumbnails and decoded audio."""
@@ -2670,6 +3172,12 @@ def make_handler(state: MediaState, csrf_token: str):
                 self._send_json(200, prog)
                 return
 
+            if path == "/api/dedup/status":
+                out = state.get_dedup_status()
+                out["qq_running"] = check_qq_running()
+                self._send_json(200, out)
+                return
+
             if path == "/api/status":
                 snap = state.get_snapshot_info()
                 with state.lock:
@@ -2772,6 +3280,23 @@ def make_handler(state: MediaState, csrf_token: str):
                 body = self._read_json()
             except Exception as exc:
                 self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            if path == "/api/dedup/scan":
+                scope = str(body.get("scope", "all"))
+                folders = [str(x) for x in (body.get("folders") or list(ALL_FOLDERS))]
+                min_bytes = int(body.get("min_bytes", 4096) or 4096)
+                res = state.start_dedup_scan(scope=scope, folders=folders, min_bytes=min_bytes)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/dedup/apply":
+                if body.get("confirm") is not True:
+                    self._send_json(400, {"ok": False, "error": "Missing explicit confirmation."})
+                    return
+                plan_digest = str(body.get("plan_digest", ""))
+                res = state.start_dedup_apply(plan_digest)
+                self._send_json(200 if res.get("ok") else 400, res)
                 return
 
             if path == "/api/toggle-legacy":
