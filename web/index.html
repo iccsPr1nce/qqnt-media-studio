@@ -147,7 +147,39 @@
               <option value="unique_bytes">按独享可释放排序</option>
               <option value="files">按文件数排序</option>
             </select>
-            <button class="btn-text btn-text-danger" id="selectVisibleBtn" title="将当前列表前 5 项标记为待删除">标删前 5</button>
+            <div class="batch-picker-wrap">
+              <button class="btn btn-mini batch-picker-btn" id="batchSelectBtn" type="button" title="按前/后自定义数量批量勾选待删或联合查看">
+                <span>批量选择</span>
+                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m6 9 6 6 6-6"/></svg>
+              </button>
+              <div class="batch-popover hidden" id="batchSelectPopover">
+                <div class="batch-pop-head">
+                  <strong>批量选择当前列表</strong>
+                  <span id="batchPopTotal">共 0 项</span>
+                </div>
+                <div class="batch-dir-seg" id="batchDirSeg">
+                  <button class="batch-dir-btn active" data-dir="top" type="button">从前往后（前 N 项）</button>
+                  <button class="batch-dir-btn" data-dir="bottom" type="button">从后往前（后 N 项）</button>
+                </div>
+                <div class="batch-count-row">
+                  <label for="batchCountInput">数量</label>
+                  <input type="number" id="batchCountInput" min="1" step="1" value="10" />
+                  <div class="batch-presets">
+                    <button class="batch-preset-btn" data-n="5" type="button">5</button>
+                    <button class="batch-preset-btn" data-n="10" type="button">10</button>
+                    <button class="batch-preset-btn" data-n="20" type="button">20</button>
+                    <button class="batch-preset-btn" data-n="50" type="button">50</button>
+                    <button class="batch-preset-btn" data-n="all" type="button">全部</button>
+                  </div>
+                </div>
+                <div class="batch-preview-box" id="batchPreviewText">请选择范围与数量</div>
+                <div class="batch-pop-actions">
+                  <button class="btn btn-subtle btn-mini" id="batchApplyViewBtn" type="button" title="用蓝框选中这批条目在右侧联合预览（不删除）">🔵 联合查看</button>
+                  <button class="btn btn-ghost btn-mini" id="batchCancelDelBtn" type="button" title="取消这批条目的待删标记">取消待删</button>
+                  <button class="btn btn-danger btn-mini" id="batchApplyDelBtn" type="button" title="用红框将这批条目加入待删除清理计划">🔴 加入清理</button>
+                </div>
+              </div>
+            </div>
           </div>
           <div class="folder-chips" id="cleanupFolderChips" title="统计与清理计划包含的媒体目录">
             <label class="chip-check"><input type="checkbox" value="Pic" checked /><span>Pic</span></label>

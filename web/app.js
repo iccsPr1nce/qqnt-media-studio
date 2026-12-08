@@ -1065,7 +1065,8 @@
     if (tab === "months") {
       controls.classList.remove("hidden");
       document.querySelector(".search-wrap").classList.add("hidden");
-      document.querySelector(".control-row").classList.add("hidden");
+      document.querySelector(".control-row").classList.remove("hidden");
+      document.getElementById("chatSortSelect").classList.add("hidden");
       await renderMonthsTree();
       if (!state.activeView || (state.activeView.kind !== "disk" && state.activeView.kind !== "multi_months")) {
         const first = (state.overview?.months || [])[0];
@@ -1120,6 +1121,7 @@
     controls.classList.remove("hidden");
     document.querySelector(".search-wrap").classList.remove("hidden");
     document.querySelector(".control-row").classList.remove("hidden");
+    document.getElementById("chatSortSelect").classList.remove("hidden");
     const q = document.getElementById("chatSearchInput").value.trim();
     const sort = document.getElementById("chatSortSelect").value;
     const folders = getSidebarFolders();
@@ -3045,26 +3047,167 @@
     });
   });
 
-  document.getElementById("selectVisibleBtn").addEventListener("click", () => {
+  /* ==================== Batch Range Picker (Top/Bottom N) ==================== */
+  let batchDir = "top"; // "top" | "bottom"
+
+  function getBatchSourceList() {
+    if (state.tab === "months") return state.overview?.months || [];
+    if (state.tab === "groups" || state.tab === "friends") return state.chats || [];
+    return [];
+  }
+
+  function getBatchTargetSlice() {
+    const list = getBatchSourceList();
+    if (!list.length) return [];
+    const rawVal = parseInt(document.getElementById("batchCountInput").value, 10);
+    const n = Math.max(1, Math.min(list.length, Number.isFinite(rawVal) ? rawVal : 1));
+    return batchDir === "bottom" ? list.slice(-n) : list.slice(0, n);
+  }
+
+  function updateBatchPreview() {
+    const list = getBatchSourceList();
+    const totalEl = document.getElementById("batchPopTotal");
+    const previewEl = document.getElementById("batchPreviewText");
+    const noun = state.tab === "months" ? "个月份" : state.tab === "friends" ? "位好友" : "个群聊";
+    if (totalEl) totalEl.textContent = `当前列表共 ${list.length} ${noun}`;
+
+    const topBtn = document.querySelector('#batchDirSeg .batch-dir-btn[data-dir="top"]');
+    const botBtn = document.querySelector('#batchDirSeg .batch-dir-btn[data-dir="bottom"]');
+    if (topBtn && botBtn) {
+      topBtn.textContent = state.tab === "months" ? "从新到旧（最近 N 个月）" : "从前往后（前 N 项）";
+      botBtn.textContent = state.tab === "months" ? "从旧到新（最早 N 个月）" : "从后往前（后 N 项）";
+    }
+
+    if (!list.length) {
+      if (previewEl) previewEl.textContent = "当前列表为空";
+      return;
+    }
+    const slice = getBatchTargetSlice();
+    const dirLabel = batchDir === "bottom"
+      ? (state.tab === "months" ? "最早" : "末尾")
+      : (state.tab === "months" ? "最近" : "前");
+    if (state.tab === "months") {
+      const sbFolders = getSidebarFolders();
+      const effFolders = sbFolders.length ? sbFolders : ALL_FOLDERS;
+      let sumB = 0;
+      slice.forEach((m) => effFolders.forEach((f) => { sumB += m[f] || 0; }));
+      const rangeTxt = slice.length > 1 ? `（${slice[0].month} ~ ${slice[slice.length - 1].month}）` : `（${slice[0].month}）`;
+      previewEl.textContent = `将选中${dirLabel} ${slice.length} 个月 ${rangeTxt} · 所选类型合计约 ${fmtBytes(sumB)}`;
+    } else {
+      let sumB = 0;
+      let uniqB = 0;
+      slice.forEach((c) => { sumB += c.bytes || 0; uniqB += c.unique_bytes || 0; });
+      previewEl.textContent = `将选中${dirLabel} ${slice.length} ${noun} · 合计 ${fmtBytes(sumB)}（独享可释放 ${fmtBytes(uniqB)}）`;
+    }
+  }
+
+  document.getElementById("batchSelectBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const pop = document.getElementById("batchSelectPopover");
+    const willOpen = pop.classList.contains("hidden");
+    document.getElementById("monthPickerPopover").classList.add("hidden");
+    document.getElementById("planCartPopover").classList.add("hidden");
+    pop.classList.toggle("hidden", !willOpen);
+    if (willOpen) updateBatchPreview();
+  });
+  document.getElementById("batchSelectPopover").addEventListener("click", (e) => e.stopPropagation());
+
+  document.querySelectorAll("#batchDirSeg .batch-dir-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      batchDir = btn.dataset.dir;
+      document.querySelectorAll("#batchDirSeg .batch-dir-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      updateBatchPreview();
+    });
+  });
+
+  document.getElementById("batchCountInput").addEventListener("input", updateBatchPreview);
+  document.querySelectorAll(".batch-preset-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const list = getBatchSourceList();
+      const val = btn.dataset.n === "all" ? Math.max(1, list.length) : Number(btn.dataset.n);
+      document.getElementById("batchCountInput").value = String(val);
+      updateBatchPreview();
+    });
+  });
+
+  document.getElementById("batchApplyDelBtn").addEventListener("click", () => {
+    const slice = getBatchTargetSlice();
+    if (!slice.length) return;
     const sbFolders = getSidebarFolders();
     const effFolders = sbFolders.length ? sbFolders : ALL_FOLDERS.slice();
     state.gallery.folders = new Set(effFolders);
     syncGalleryFolderCheckboxes();
-    state.chats.slice(0, 5).forEach((c) => {
-      state.selectedChats.set(`${c.kind}:${c.id}`, c);
-      addChatToPlan(c, [], effFolders, "all");
-    });
-    if (state.chats[0]) {
-      if (state.activeView?.kind === state.chats[0].kind && state.activeView?.id === state.chats[0].id) {
-        loadGallery(false);
-      } else {
-        openChatView(state.chats[0]);
+
+    if (state.tab === "months") {
+      slice.forEach((m) => {
+        clearMonthDeletePlans(m.month);
+        const entry = makeMonthPlanEntry(m.month, m, effFolders);
+        state.planItems.set(entry.key, entry);
+        clearExclusionsForPayload(entry.payload);
+      });
+      pruneRedundantManualPicks();
+      renderMonthsTree();
+    } else {
+      slice.forEach((c) => {
+        setChatDeleteScope(c, null, effFolders);
+      });
+      pruneRedundantManualPicks();
+      if (slice[0]) {
+        if (state.activeView?.kind === slice[0].kind && state.activeView?.id === slice[0].id) {
+          loadGallery(false);
+        } else {
+          openChatView(slice[0]);
+        }
       }
+      renderChatList();
     }
     syncVisibleCardSelections();
     updateSelectionDock();
-    renderChatList();
     renderInspectorActions();
+    document.getElementById("batchSelectPopover").classList.add("hidden");
+    showToast(`已将${batchDir === "bottom" ? "末尾" : "前"} ${slice.length} 项加入清理计划`);
+  });
+
+  document.getElementById("batchCancelDelBtn").addEventListener("click", () => {
+    const slice = getBatchTargetSlice();
+    if (!slice.length) return;
+    if (state.tab === "months") {
+      slice.forEach((m) => clearMonthDeletePlans(m.month));
+      renderMonthsTree();
+    } else {
+      slice.forEach((c) => clearChatDeletePlans(c.kind, c.id));
+      renderChatList();
+    }
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderInspectorActions();
+    document.getElementById("batchSelectPopover").classList.add("hidden");
+    showToast(`已取消这 ${slice.length} 项的待删标记`);
+  });
+
+  document.getElementById("batchApplyViewBtn").addEventListener("click", () => {
+    const slice = getBatchTargetSlice();
+    if (!slice.length) return;
+    if (state.tab === "months") {
+      state.selectedMonths.clear();
+      state.selectedMonthChats.clear();
+      slice.forEach((m) => state.selectedMonths.set(m.month, m));
+      applyMonthsMultiView(slice[0]);
+      renderMonthsTree();
+    } else {
+      const expectedKind = state.tab === "friends" ? "friend" : "group";
+      for (const k of Array.from(state.viewedChats.keys())) {
+        if (k.startsWith(`${expectedKind}:`)) state.viewedChats.delete(k);
+      }
+      for (const k of Array.from(state.viewedChatMonths.keys())) {
+        if (k.startsWith(`${expectedKind}:`)) state.viewedChatMonths.delete(k);
+      }
+      slice.forEach((c) => state.viewedChats.set(`${c.kind}:${c.id}`, c));
+      applyChatsMultiView(slice[0]);
+      renderChatList();
+    }
+    document.getElementById("batchSelectPopover").classList.add("hidden");
+    showToast(`已在右侧联合展示这 ${slice.length} 项`);
   });
 
   document.getElementById("clearSelectionBtn").addEventListener("click", () => {
@@ -3135,6 +3278,7 @@
   document.addEventListener("click", () => {
     document.getElementById("monthPickerPopover").classList.add("hidden");
     document.getElementById("planCartPopover").classList.add("hidden");
+    document.getElementById("batchSelectPopover")?.classList.add("hidden");
   });
   document.getElementById("monthSelectAllBtn").addEventListener("click", () => {
     state.gallery.selectedMonths = null;
@@ -3279,6 +3423,7 @@
       }
     } else if (e.key === "Escape") {
       document.getElementById("monthPickerPopover").classList.add("hidden");
+      document.getElementById("batchSelectPopover")?.classList.add("hidden");
       closeModal("analyzeModal");
       closeModal("planModal");
       closeModal("settingsModal");
