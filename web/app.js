@@ -36,6 +36,7 @@
     settings: loadSettings(),
     planItems: new Map(),          // Unified cleanup plan cart: key -> { key, type, tag, title, scope, payload, estBytes }
     planImpact: null,              // Live cross-chat impact snapshot from POST /api/plan-impact
+    protectedChats: new Map(),     // Chats locked for integrity: "group:id" | "friend:id" -> { kind, id, name }
     pickedFiles: new Map(),        // Explicitly checked individual files: rel -> item
     excludedFiles: new Map(),      // Individual files excluded from bulk plan rules: rel -> item snapshot
     lastPickedIdx: -1,             // For Shift+Click range selection on media cards
@@ -73,6 +74,7 @@
   let gallerySeq = 0;
   let planImpactTimer = null;
   let planImpactSeq = 0;
+  let planModalDone = false;
   const activeInlineVideos = new Set();  // poster DOM nodes currently mounted with inline <video>
   const bootingInlineVideos = new Set(); // videos currently loading their first frame
   const pendingInlineVideos = new Set(); // visible poster nodes queued for staggered boot
@@ -1451,6 +1453,32 @@
     return false;
   }
 
+  function toggleChatProtected(chat, wantProtect) {
+    if (!chat) return;
+    const key = `${chat.kind}:${chat.id}`;
+    if (wantProtect) {
+      state.protectedChats.set(key, { kind: chat.kind, id: chat.id, name: chat.name || chat.id });
+      // Mutual exclusion: remove any delete plan targeting this protected chat
+      clearChatDeletePlans(chat.kind, chat.id);
+      for (const [rel, item] of Array.from(state.pickedFiles.entries())) {
+        const srcs = Array.isArray(item.sources) ? item.sources : [];
+        if (item._originChatKey === key || srcs.some((s) => `${s.kind}:${s.id}` === key)) {
+          state.pickedFiles.delete(rel);
+        }
+      }
+      syncManualPlanEntry();
+      showToast(`🛡 已锁定「${chat.name || chat.id}」完整保护：与其共用的文件将自动跳过不删`);
+    } else {
+      state.protectedChats.delete(key);
+      showToast(`已解除「${chat.name || chat.id}」的完整性保护`);
+    }
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderInspectorActions();
+    if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    else if (state.tab === "months") renderMonthsTree();
+  }
+
   function clearChatDeletePlans(kind, id) {
     const syncKey = `${kind}:${id}`;
     for (const [k, entry] of Array.from(state.planItems.entries())) {
@@ -1579,18 +1607,20 @@
       const delSubCount = delMonthsSet.size;
       const isDelAny = delWhole || delSubCount > 0;
       const isGold = isChatForceShared(c.kind, c.id);
+      const isShielded = state.protectedChats.has(key);
       const imp = state.planImpact?.by_chat?.[key] || null;
+      const shImp = state.planImpact?.shielded_by_chat?.[key] || null;
       const active = (state.activeView?.kind === c.kind && state.activeView?.id === c.id)
         || (state.activeView?.kind === "multi_chats" && (viewWhole || viewSubCount > 0));
       const expanded = state.expandedChats.has(key);
       const cachedMonths = expanded ? state.chatMonthsCache.get(`${key}::${fKey}`) : null;
 
       const sharedTotal = Math.max(0, (c.bytes || 0) - (c.unique_bytes || 0));
-      const uniqDel = imp ? Math.min(c.unique_bytes || 0, imp.unique_del_bytes || 0) : (delWhole ? (c.unique_bytes || 0) : 0);
+      const uniqDel = isShielded ? 0 : (imp ? Math.min(c.unique_bytes || 0, imp.unique_del_bytes || 0) : (delWhole ? (c.unique_bytes || 0) : 0));
       const uniqKeep = Math.max(0, (c.unique_bytes || 0) - uniqDel);
-      const sharedDel = imp ? Math.min(sharedTotal, imp.shared_del_bytes || 0) : (delWhole && isGold ? sharedTotal : 0);
+      const sharedDel = isShielded ? 0 : (imp ? Math.min(sharedTotal, imp.shared_del_bytes || 0) : (delWhole && isGold ? sharedTotal : 0));
       const sharedKeep = Math.max(0, sharedTotal - sharedDel);
-      const hasSpillover = !isGold && sharedDel > 0;
+      const hasSpillover = !isShielded && !isGold && sharedDel > 0;
 
       const uniqDelPct = (uniqDel / maxBytes * 100).toFixed(2);
       const uniqKeepPct = (uniqKeep / maxBytes * 100).toFixed(2);
@@ -1605,6 +1635,7 @@
       ].join("");
 
       const barTitleParts = [
+        isShielded ? "🛡 已保护完整：本会话所有文件（含共用）均跳过不删" : "",
         uniqDel > 0 ? `红色：待删独享 ${fmtBytes(uniqDel)}` : "",
         uniqKeep > 0 ? `蓝色：保留独享 ${fmtBytes(uniqKeep)}` : "",
         sharedDel > 0 ? `金色：待删跨会话共用 ${fmtBytes(sharedDel)}${hasSpillover ? "（由其他会话连带影响）" : ""}` : "",
@@ -1613,12 +1644,15 @@
       const barTitle = barTitleParts.join(" · ") || "深色为该会话独享，浅色为与其他会话共用";
 
       let impactTagHtml = "";
-      if (isGold && (uniqDel + sharedDel) > 0) {
+      if (isShielded) {
+        const savedTxt = shImp && shImp.bytes > 0 ? ` · 免删 ${fmtBytes(shImp.bytes)}` : "";
+        impactTagHtml = `<div class="chat-impact-line"><button class="chat-shield-chip is-active" data-shield-key="${escapeHtml(key)}" type="button" title="点击解除完整性保护">🛡 已保完整${savedTxt} ×</button></div>`;
+      } else if (isGold && (uniqDel + sharedDel) > 0) {
         impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="金色强制清理：包含独享与跨会话共用">✦ 含共用将删 ${fmtBytes(uniqDel + sharedDel)}</span></div>`;
       } else if (isDelAny && uniqDel > 0 && sharedDel > 0) {
-        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red">删独享 ${fmtBytes(uniqDel)}</span><span class="chat-impact-tag is-gold" title="同时受跨会话共用清理连带影响">✦ 连带 ${fmtBytes(sharedDel)}</span></div>`;
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red">删独享 ${fmtBytes(uniqDel)}</span><span class="chat-impact-tag is-gold" title="同时受跨会话共用清理连带影响">✦ 连带 ${fmtBytes(sharedDel)}</span><button class="chat-shield-chip" data-shield-key="${escapeHtml(key)}" type="button" title="保留本会话完整性：自动取消其他会话与本会话交集的共用清理">🛡 保完整</button></div>`;
       } else if (hasSpillover) {
-        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="其他会话勾选了跨会话共用或单选了共用文件，本会话中对应共用内容也将一并被删">✦ 跨会话连带删 ${fmtBytes(sharedDel)}</span></div>`;
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="其他会话勾选了跨会话共用或单选了共用文件，本会话中对应共用内容也将一并被删">✦ 跨会话连带删 ${fmtBytes(sharedDel)}</span><button class="chat-shield-chip" data-shield-key="${escapeHtml(key)}" type="button" title="快速保护此会话完整：自动取消与本会话交集的共用文件清理">🛡 保完整</button></div>`;
       } else if (isDelAny && uniqDel > 0) {
         impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red" title="安全红框：仅删独享部分，跨会话共用自动受保护">删独享 ${fmtBytes(uniqDel)}</span></div>`;
       }
@@ -1674,7 +1708,7 @@
         "chat-row",
         "month-row-grid",
         active ? "active" : "",
-        isGold ? "is-gold" : (isDelAny ? "is-del" : ""),
+        isShielded ? "is-shielded" : (isGold ? "is-gold" : (isDelAny ? "is-del" : "")),
         hasSpillover ? "is-gold-spillover" : "",
       ].filter(Boolean).join(" ");
 
@@ -1803,10 +1837,18 @@
       const chat = state.chats.find((c) => `${c.kind}:${c.id}` === key);
       if (!chat) return;
       row.addEventListener("click", (e) => {
-        if (e.target.closest(".month-expand-btn") || e.target.closest(".month-del-slot") || e.target.classList.contains("chat-check")) return;
+        if (e.target.closest(".month-expand-btn") || e.target.closest(".month-del-slot") || e.target.closest(".chat-shield-chip") || e.target.classList.contains("chat-check")) return;
         openChatView(chat);
         renderChatList();
       });
+
+      const shieldChip = row.querySelector(".chat-shield-chip");
+      if (shieldChip) {
+        shieldChip.addEventListener("click", (e) => {
+          e.stopPropagation();
+          toggleChatProtected(chat, !state.protectedChats.has(key));
+        });
+      }
 
       const viewCb = row.querySelector(".chat-view-check");
       viewCb.addEventListener("change", () => {
@@ -1823,6 +1865,9 @@
       const delCb = row.querySelector(".chat-del-check");
       delSlot.addEventListener("click", (e) => e.stopPropagation());
       delCb.addEventListener("change", () => {
+        if (state.protectedChats.has(key)) {
+          state.protectedChats.delete(key);
+        }
         const wasWhole = isChatWholeMarkedDelete(chat.kind, chat.id);
         const wasSub = getChatMarkedDeleteMonths(chat.kind, chat.id).size > 0;
         const wasGold = isChatForceShared(chat.kind, chat.id);
@@ -2042,8 +2087,20 @@
     return false;
   }
 
+  function isItemShieldedByProtectedChat(item) {
+    if (!item || state.protectedChats.size === 0) return false;
+    const srcs = Array.isArray(item.sources) ? item.sources : [];
+    if (srcs.some((s) => state.protectedChats.has(`${s.kind}:${s.id}`))) return true;
+    const v = state.activeView;
+    if (v && (v.kind === "group" || v.kind === "friend") && state.protectedChats.has(`${v.kind}:${v.id}`)) {
+      return true;
+    }
+    return false;
+  }
+
   function getItemSelectionState(item) {
     if (!item) return "none";
+    if (isItemShieldedByProtectedChat(item)) return "shielded";
     const isShared = Number(item.shared_count || 0) > 1;
     if (state.pickedFiles.has(item.rel)) {
       return isShared ? "gold" : "red";
@@ -2115,17 +2172,23 @@
     card.classList.toggle("is-selected", st === "red");
     card.classList.toggle("is-selected-gold", st === "gold");
     card.classList.toggle("is-protected", st === "protected");
+    card.classList.toggle("is-shielded", st === "shielded");
     const cb = card.querySelector(".card-select-cb");
-    if (cb) cb.checked = sel;
+    if (cb) {
+      cb.checked = sel;
+      cb.disabled = st === "shielded";
+    }
     const wrap = card.querySelector(".card-select-wrap");
     if (wrap) {
-      wrap.title = st === "gold"
-        ? "✦ 已标记清理（含跨会话共用，将同步从其他会话移除）· 点击取消"
-        : st === "protected"
-          ? "🔒 跨会话共用已受安全保护（当前不会被删）· 点击可单独强选加入清理"
-          : st === "red"
-            ? "已加入清理（独享文件）· 点击取消保留"
-            : "勾选/取消该文件（支持 Shift 连选）";
+      wrap.title = st === "shielded"
+        ? "🛡 该文件关联的会话已设为「保护完整」，本次清理将自动跳过"
+        : st === "gold"
+          ? "✦ 已标记清理（含跨会话共用，将同步从其他会话移除）· 点击取消"
+          : st === "protected"
+            ? "🔒 跨会话共用已受安全保护（当前不会被删）· 点击可单独强选加入清理"
+            : st === "red"
+              ? "已加入清理（独享文件）· 点击取消保留"
+              : "勾选/取消该文件（支持 Shift 连选）";
     }
   }
 
@@ -2143,6 +2206,13 @@
 
   function setItemSelected(item, wantSelected, silent = false) {
     if (!item) return;
+    if (wantSelected && isItemShieldedByProtectedChat(item)) {
+      if (!silent) {
+        syncVisibleCardSelections();
+        showToast("该文件关联的会话已开启「🛡 保护完整」，请先解除保护后再勾选");
+      }
+      return;
+    }
     const rels = (Array.isArray(item.collapsed_rels) && item.collapsed_rels.length > 1)
       ? item.collapsed_rels
       : [item.rel];
@@ -2539,14 +2609,30 @@
       extraBtns.push(`<button class="btn btn-ghost" id="clearPickedBtn" type="button" title="清空逐张勾选的单张文件">清空单选 (${pickedCount})</button>`);
     }
 
+    const isSingleChat = v.kind === "group" || v.kind === "friend";
+    const singleChatKey = isSingleChat ? `${v.kind}:${v.id}` : "";
+    const isSingleShielded = isSingleChat && state.protectedChats.has(singleChatKey);
+    const shieldBtnHtml = isSingleChat
+      ? `<button class="btn ${isSingleShielded ? "btn-shield" : "btn-shield-outline"}" id="toggleShieldChatBtn" type="button" title="${isSingleShielded ? "已锁定此会话完整：其他会话的跨会话清理也会自动跳过与本会话交集的文件 · 点击解除" : "保护此会话完整：即使其他会话勾选了金色跨会话清理，也会自动跳过本会话的共用交集"}">${isSingleShielded ? "🛡 已保护完整 ✓" : "🛡 保护此会话完整"}</button>`
+      : "";
+
     const goldBtnHtml = hasSharedPotential
       ? `<button class="btn ${allGold ? "btn-gold" : "btn-gold-outline"}" id="toggleGoldPlanBtn" type="button" title="${allGold ? "已开启金色模式：连同跨会话共用内容一并清理，点击降级回仅删独享" : "金色等级：连同此会话被其他群聊/好友共用的媒体一并加入清理清单"}">${allGold ? `✦ 已含跨会话共用 ✓${exclCount ? `（排除 ${exclCount} 张）` : ""}` : (allInPlan ? "✦ 升级：含跨会话共用一起删" : "✦ 含跨会话共用一起删")}</button>`
       : "";
 
     el.innerHTML = `
       ${extraBtns.join("")}
+      ${shieldBtnHtml}
       <button class="btn ${redBtnCls}" id="toggleActivePlanBtn" type="button">${label}</button>
       ${goldBtnHtml}`;
+
+    const toggleShieldBtn = document.getElementById("toggleShieldChatBtn");
+    if (toggleShieldBtn && isSingleChat) {
+      toggleShieldBtn.onclick = () => {
+        const chatObj = v.chat || state.chats.find((c) => `${c.kind}:${c.id}` === singleChatKey) || { kind: v.kind, id: v.id, name: v.title };
+        toggleChatProtected(chatObj, !isSingleShielded);
+      };
+    }
 
     const clearExclBtn = document.getElementById("clearExclBtn");
     if (clearExclBtn) {
@@ -2572,6 +2658,9 @@
 
     const applyViewEntries = (wantGold) => {
       entries.forEach((e) => {
+        if (e.chatSyncKey && state.protectedChats.has(e.chatSyncKey)) {
+          state.protectedChats.delete(e.chatSyncKey);
+        }
         const tp = e.payload;
         const isChatTarget = (tp?.type === "chat" || tp?.type === "month_chat") && (tp.kind === "group" || tp.kind === "friend");
         if (isChatTarget) {
@@ -2679,6 +2768,18 @@
           <button class="cart-remove-btn" id="cartClearExclBtn" title="清空所有排除列表" type="button">&times;</button>
         </div>`
       : "";
+    const shieldNotes = Array.from(state.protectedChats.entries()).map(([sKey, meta]) => {
+      const shImp = state.planImpact?.shielded_by_chat?.[sKey];
+      const savedTxt = shImp && shImp.bytes > 0 ? ` · 自动避开交集 ${fmtBytes(shImp.bytes)} (${shImp.files} 项)` : " · 跳过其全部独享与共用文件";
+      return `<div class="cart-item is-shield-item">
+          <span class="subchat-tag shield">🛡</span>
+          <div class="cart-item-main">
+            <div class="cart-item-title" title="${escapeHtml(meta.name)}">保护完整 · ${escapeHtml(meta.name)}</div>
+            <div class="cart-item-sub">保留此会话完整性${savedTxt}</div>
+          </div>
+          <button class="cart-remove-btn cart-unshield-btn" data-unshield-key="${escapeHtml(sKey)}" title="解除此会话保护" type="button">&times;</button>
+        </div>`;
+    }).join("");
     listEl.innerHTML = Array.from(state.planItems.values()).map((it) => {
       const goldTag = it.payload?.include_shared
         ? `<span class="cart-gold-tag" title="金色等级：含跨会话共用文件">✦ 含共用</span>`
@@ -2692,12 +2793,19 @@
         </div>
         <button class="cart-remove-btn" data-remove-key="${escapeHtml(it.key)}" title="移出计划" type="button">&times;</button>
       </div>`;
-    }).join("") + exclNote;
+    }).join("") + shieldNotes + exclNote;
 
     listEl.querySelectorAll(".cart-remove-btn[data-remove-key]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         removePlanItem(btn.dataset.removeKey);
+      });
+    });
+    listEl.querySelectorAll(".cart-unshield-btn[data-unshield-key]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const meta = state.protectedChats.get(btn.dataset.unshieldKey);
+        if (meta) toggleChatProtected(meta, false);
       });
     });
     const exclBtn = document.getElementById("cartClearExclBtn");
@@ -2755,9 +2863,12 @@
     const goldPill = sharedBytes > 0
       ? `<span class="dock-gold-pill" title="包含跨会话共用文件，删除后所有相关会话中该文件均会移除">✦ 含共用 ${fmtBytes(sharedBytes)}</span>`
       : "";
+    const shieldPill = state.protectedChats.size > 0
+      ? `<span class="dock-shield-pill" title="已锁定保留完整性的会话，交集文件将自动跳过不删">🛡 保 ${state.protectedChats.size} 会话${imp?.shielded_bytes > 0 ? ` (-${fmtBytes(imp.shielded_bytes)})` : ""}</span>`
+      : "";
 
     document.getElementById("dockCount").textContent = `清理计划 · ${count} 项`;
-    document.getElementById("dockMeta").innerHTML = `${escapeHtml(parts.join(" + ") + sizeTxt)}${goldPill}`;
+    document.getElementById("dockMeta").innerHTML = `${escapeHtml(parts.join(" + ") + sizeTxt)}${goldPill}${shieldPill}`;
   }
 
   function schedulePlanImpactRefresh(immediate = false) {
@@ -2775,17 +2886,20 @@
     const run = async () => {
       const items = Array.from(state.planItems.values()).map((it) => it.payload);
       const excludeRels = Array.from(state.excludedFiles.keys());
+      const protectedChats = Array.from(state.protectedChats.keys());
       const sbFolders = getSidebarFolders();
       const folders = sbFolders.length ? sbFolders : ALL_FOLDERS;
       try {
         const res = await apiPost("/api/plan-impact", {
           items,
           exclude_rels: excludeRels,
+          protected_chats: protectedChats,
           folders,
         });
         if (seq !== planImpactSeq) return;
         state.planImpact = res;
         renderDockSummary();
+        renderPlanCartList();
         if (state.tab === "groups" || state.tab === "friends") {
           renderChatList();
         }
@@ -3298,13 +3412,17 @@
     btn.classList.toggle("is-selected", st === "red");
     btn.classList.toggle("is-selected-gold", st === "gold");
     btn.classList.toggle("is-protected", st === "protected");
-    btn.textContent = st === "gold"
-      ? "✦ 已标记清理（含共用）"
-      : st === "red"
-        ? "☑ 已标记待删"
-        : st === "protected"
-          ? "🔒 共用受保护 · 强选清理"
-          : "☐ 标记删除";
+    btn.classList.toggle("is-shielded", st === "shielded");
+    btn.disabled = st === "shielded";
+    btn.textContent = st === "shielded"
+      ? "🛡 关联会话已保护（不可删）"
+      : st === "gold"
+        ? "✦ 已标记清理（含共用）"
+        : st === "red"
+          ? "☑ 已标记待删"
+          : st === "protected"
+            ? "🔒 共用受保护 · 强选清理"
+            : "☐ 标记删除";
   }
 
   function openLightbox(idx) {
@@ -3509,15 +3627,24 @@
   }
 
   function renderPlanModal(res) {
+    planModalDone = false;
     document.getElementById("planErrorBox").classList.add("hidden");
     document.getElementById("planSuccessBox").classList.add("hidden");
-    document.getElementById("confirmDeleteBtn").disabled = res.file_count === 0 || state.qqRunning;
+    const cancelBtn = document.getElementById("planCancelBtn");
+    if (cancelBtn) cancelBtn.classList.remove("hidden");
+    const confirmBtn = document.getElementById("confirmDeleteBtn");
+    confirmBtn.className = "btn btn-danger";
+    confirmBtn.textContent = "确认执行物理删除";
+    confirmBtn.disabled = res.file_count === 0 || state.qqRunning;
 
-    const thirdTile = res.plan_kind === "orphans"
-      ? `<div class="stat-tile"><span>清理模式</span><strong>孤儿未引用</strong></div>`
-      : res.plan_kind === "months" && !res.protected_shared_md5s
-        ? `<div class="stat-tile"><span>清理模式</span><strong>按月筛选</strong></div>`
-        : `<div class="stat-tile"><span>已自动保护共用 MD5</span><strong>${(res.protected_shared_md5s || 0).toLocaleString()} 个</strong></div>`;
+    const hasShielded = (res.shielded_files || 0) > 0;
+    const thirdTile = hasShielded
+      ? `<div class="stat-tile is-shield"><span>🛡 已保护完整会话跳过</span><strong>${res.shielded_files.toLocaleString()} 项 · ${fmtBytes(res.shielded_bytes || 0)}</strong></div>`
+      : res.plan_kind === "orphans"
+        ? `<div class="stat-tile"><span>清理模式</span><strong>孤儿未引用</strong></div>`
+        : res.plan_kind === "months" && !res.protected_shared_md5s
+          ? `<div class="stat-tile"><span>清理模式</span><strong>按月筛选</strong></div>`
+          : `<div class="stat-tile"><span>已自动保护共用 MD5</span><strong>${(res.protected_shared_md5s || 0).toLocaleString()} 个</strong></div>`;
 
     const hasForcedGold = (res.forced_shared_files || 0) > 0;
     const goldTile = hasForcedGold
@@ -3591,6 +3718,7 @@
       const res = await apiPost("/api/plan-unified", {
         items,
         exclude_rels: Array.from(state.excludedFiles.keys()),
+        protected_chats: Array.from(state.protectedChats.keys()),
       });
       document.getElementById("planCartPopover").classList.add("hidden");
       renderPlanModal(res);
@@ -3604,6 +3732,7 @@
 
   async function applyDelete() {
     const btn = document.getElementById("confirmDeleteBtn");
+    const cancelBtn = document.getElementById("planCancelBtn");
     const errBox = document.getElementById("planErrorBox");
     const okBox = document.getElementById("planSuccessBox");
     errBox.classList.add("hidden");
@@ -3612,8 +3741,15 @@
     btn.textContent = "正在安全删除...";
     try {
       const res = await apiPost("/api/delete", { confirm: true });
-      okBox.textContent = `清理完成！已删除 ${res.deleted_files.toLocaleString()} 个文件，共释放 ${fmtBytes(res.deleted_bytes)}。审计日志：${res.log_path}`;
+      const incTag = res.incremental_updated ? "（已实时减量更新索引）" : "";
+      okBox.textContent = `清理完成！已删除 ${res.deleted_files.toLocaleString()} 个文件，共释放 ${fmtBytes(res.deleted_bytes)}${incTag}。审计日志：${res.log_path}`;
       okBox.classList.remove("hidden");
+      planModalDone = true;
+      if (cancelBtn) cancelBtn.classList.add("hidden");
+      btn.className = "btn btn-primary";
+      btn.textContent = "确认";
+      btn.disabled = false;
+
       state.planItems.clear();
       state.planImpact = null;
       state.pickedFiles.clear();
@@ -3628,12 +3764,11 @@
       updateSelectionDock();
       await initData();
       if (state.activeView) await loadGallery(false);
-      showToast(`已释放 ${fmtBytes(res.deleted_bytes)}`);
+      showToast(`已释放 ${fmtBytes(res.deleted_bytes)}${incTag}`);
     } catch (err) {
       errBox.textContent = err.message;
       errBox.classList.remove("hidden");
       btn.disabled = false;
-    } finally {
       btn.textContent = "确认执行物理删除";
     }
   }
@@ -3931,6 +4066,8 @@
 
   document.getElementById("clearSelectionBtn").addEventListener("click", () => {
     state.planItems.clear();
+    state.planImpact = null;
+    state.protectedChats.clear();
     state.pickedFiles.clear();
     state.excludedFiles.clear();
     state.selectedChats.clear();
@@ -3940,7 +4077,7 @@
     syncVisibleCardSelections();
     updateSelectionDock();
     renderInspectorActions();
-    showToast("已清空清理计划");
+    showToast("已清空清理计划与保护锁");
   });
 
   const legacyToggleCb = document.getElementById("legacyToggleCb");
@@ -3954,6 +4091,8 @@
         state.monthChatsCache.clear();
         state.chatMonthsCache.clear();
         state.planItems.clear();
+        state.planImpact = null;
+        state.protectedChats.clear();
         state.pickedFiles.clear();
         state.excludedFiles.clear();
         state.selectedChats.clear();
@@ -4688,7 +4827,13 @@
   document.getElementById("openAnalyzeBtn").addEventListener("click", () => openModal("analyzeModal"));
   document.getElementById("startAnalyzeBtn").addEventListener("click", runAnalyze);
   document.getElementById("generatePlanBtn").addEventListener("click", openPlanPreview);
-  document.getElementById("confirmDeleteBtn").addEventListener("click", applyDelete);
+  document.getElementById("confirmDeleteBtn").addEventListener("click", () => {
+    if (planModalDone) {
+      closeModal("planModal");
+      return;
+    }
+    applyDelete();
+  });
 
   const copyKeyCmdBtn = document.getElementById("copyKeyCmdBtn");
   if (copyKeyCmdBtn) {

@@ -1302,6 +1302,16 @@ select {
   border-color: rgba(255, 216, 77, 0.34);
   box-shadow: inset 2px 0 0 var(--gold);
 }
+.chat-row.is-shielded {
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.08) 0%, var(--success-soft) 100%);
+  border-color: rgba(52, 211, 153, 0.45);
+  box-shadow: inset 2px 0 0 var(--success);
+}
+.chat-row.active.is-shielded {
+  background: linear-gradient(90deg, var(--accent-soft) 0%, var(--success-soft) 100%);
+  border-color: rgba(52, 211, 153, 0.62);
+  box-shadow: inset 2px 0 0 var(--success);
+}
 
 .chat-check { width: 15px; height: 15px; accent-color: var(--accent); cursor: pointer; }
 .del-check {
@@ -1441,6 +1451,39 @@ select {
 }
 .chat-impact-tag.is-red {
   background: var(--danger-soft);
+  color: var(--danger);
+}
+.chat-shield-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(52, 211, 153, 0.46);
+  background: var(--success-soft);
+  color: var(--success);
+  font-family: inherit;
+  font-size: 10px;
+  line-height: 1.5;
+  font-weight: 650;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease, color 0.14s ease;
+}
+.chat-shield-chip:hover {
+  background: var(--success);
+  border-color: var(--success);
+  color: #052e1c;
+  transform: translateY(-0.5px);
+}
+.chat-shield-chip.is-active {
+  background: var(--success-soft);
+  border-color: var(--success);
+  color: var(--success);
+}
+.chat-shield-chip.is-active:hover {
+  background: rgba(220, 38, 38, 0.16);
+  border-color: var(--danger);
   color: var(--danger);
 }
 
@@ -1895,6 +1938,63 @@ select {
 }
 .media-card.is-protected .badge-tr {
   border: 1px solid rgba(255, 216, 77, 0.5);
+}
+
+.media-card.is-shielded {
+  border-color: rgba(52, 211, 153, 0.52);
+  box-shadow: 0 0 0 1px var(--success-soft);
+}
+.media-card.is-shielded .card-select-wrap {
+  border-color: rgba(52, 211, 153, 0.65);
+  background: rgba(5, 46, 28, 0.72);
+  cursor: not-allowed;
+}
+.media-card.is-shielded .badge-tr {
+  background: rgba(5, 46, 28, 0.85);
+  color: #6ee7b7;
+  border: 1px solid rgba(52, 211, 153, 0.55);
+}
+
+.btn-shield-outline {
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid rgba(52, 211, 153, 0.45);
+  font-weight: 600;
+}
+.btn-shield-outline:hover {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: var(--success);
+}
+.btn-shield {
+  background: var(--success);
+  color: #042416;
+  border: 1px solid var(--success);
+  font-weight: 700;
+  box-shadow: 0 0 10px rgba(52, 211, 153, 0.38);
+}
+.btn-shield:hover {
+  filter: brightness(1.06);
+}
+.dock-shield-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid rgba(52, 211, 153, 0.48);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.cart-item.is-shield-item {
+  background: var(--success-soft);
+  border-color: rgba(52, 211, 153, 0.35);
+}
+.subchat-tag.shield {
+  color: var(--success);
+  border-color: rgba(52, 211, 153, 0.45);
 }
 
 /* Precious 24K Gold Action Buttons */
@@ -3310,6 +3410,12 @@ select {
   border-color: rgba(255, 216, 77, 0.45);
   color: #fde68a;
 }
+.lb-select-btn.is-shielded {
+  background: rgba(16, 185, 129, 0.16);
+  border-color: rgba(52, 211, 153, 0.55);
+  color: #6ee7b7;
+  cursor: not-allowed;
+}
 
 .stat-tile.is-gold {
   background: var(--gold-soft);
@@ -3318,6 +3424,13 @@ select {
 }
 .stat-tile.is-gold strong {
   color: var(--gold);
+}
+.stat-tile.is-shield {
+  background: var(--success-soft);
+  border-color: rgba(52, 211, 153, 0.5);
+}
+.stat-tile.is-shield strong {
+  color: var(--success);
 }
 .inline-alert.is-gold-warn {
   background: var(--gold-soft);

@@ -390,7 +390,7 @@ class MediaState:
         }
 
         # Background NTFS Hardlink Deduplication state
-        self._dedup_lock = threading.Lock()
+        self._dedup_lock = threading.RLock()
         self.dedup_plan: dict | None = None
         self.dedup_job: dict = {
             "phase": "idle",  # idle | scanning | ready | applying | done | error
@@ -515,6 +515,7 @@ class MediaState:
             self.legacy_unmatched_files = []
             self.legacy_detected = self._detect_legacy_dirs()
             self.storage_audit_cache = None
+            self._clear_dedup_plan()
         with self._progress_lock:
             self.index_progress.update({
                 "phase": "idle",
@@ -559,6 +560,104 @@ class MediaState:
             "snapshot_error": fresh_err,
         }
 
+    @staticmethod
+    def _summarize_disk_files(
+        entries: list[dict], legacy_detected: bool, include_legacy: bool,
+    ) -> tuple[dict[str, list[dict]], dict]:
+        by_md5 = defaultdict(list)
+        categories = {folder: {"bytes": 0, "files": 0} for folder in ALL_FOLDERS}
+        pic_breakdown = {"ori_bytes": 0, "ori_files": 0, "thumb_bytes": 0, "thumb_files": 0}
+        months = {}
+        legacy_bytes = legacy_files = total_bytes = 0
+        hardlink_saved_bytes = hardlink_merged_files = 0
+        seen_inodes = set()
+
+        for entry in entries:
+            size, folder = entry["bytes"], entry["folder"]
+            total_bytes += size
+            categories[folder]["bytes"] += size
+            categories[folder]["files"] += 1
+            if entry["source"] == "qq9":
+                legacy_bytes += size
+                legacy_files += 1
+            if entry["md5"]:
+                by_md5[entry["md5"]].append(entry)
+            if folder == "Pic":
+                variant = "ori" if entry["variant"] == "ori" else "thumb"
+                pic_breakdown[f"{variant}_bytes"] += size
+                pic_breakdown[f"{variant}_files"] += 1
+            month = entry["month"] or "未分月"
+            if month not in months:
+                months[month] = {"month": month, "bytes": 0, "files": 0, **dict.fromkeys(ALL_FOLDERS, 0)}
+            months[month]["bytes"] += size
+            months[month]["files"] += 1
+            months[month][folder] += size
+            inode = entry.get("inode_key")
+            if inode:
+                if inode in seen_inodes:
+                    hardlink_saved_bytes += size
+                    hardlink_merged_files += 1
+                seen_inodes.add(inode)
+
+        return by_md5, {
+            "total_bytes": total_bytes,
+            "physical_bytes": total_bytes - hardlink_saved_bytes,
+            "hardlink_saved_bytes": hardlink_saved_bytes,
+            "hardlink_merged_files": hardlink_merged_files,
+            "total_files": len(entries),
+            "nt_total_bytes": total_bytes - legacy_bytes,
+            "nt_total_files": len(entries) - legacy_files,
+            "legacy_detected": legacy_detected,
+            "include_legacy": include_legacy,
+            "legacy_total_bytes": legacy_bytes,
+            "legacy_total_files": legacy_files,
+            "categories": categories,
+            "pic_breakdown": pic_breakdown,
+            "months": sorted(months.values(), key=lambda row: (row["month"] != "未分月", row["month"]), reverse=True),
+        }
+
+    def _clear_dedup_plan(self):
+        with self._dedup_lock:
+            self.dedup_plan = None
+            if self.dedup_job["phase"] == "ready":
+                self.dedup_job.update(
+                    phase="idle", percent=0.0, stage_label="", detail="",
+                    summary=None, sample_groups=[], plan_digest="",
+                )
+
+    def apply_subtractive_delete(self, deleted_rels: set[str]) -> bool:
+        with self.lock:
+            if not self.disk_ready or not deleted_rels:
+                return False
+            entries = [entry for entry in self.all_files if entry["rel"] not in deleted_rels]
+            inode_counts = defaultdict(int)
+            for entry in entries:
+                if entry.get("inode_key"):
+                    inode_counts[entry["inode_key"]] += 1
+            # Once only one indexed link survives, it is indistinguishable
+            # from an ordinary file in a fresh scan.
+            for i, entry in enumerate(entries):
+                inode = entry.get("inode_key")
+                if inode and inode_counts[inode] == 1:
+                    entries[i] = {key: value for key, value in entry.items() if key not in ("inode_key", "is_hardlinked")}
+
+            by_md5, summary = self._summarize_disk_files(entries, self.legacy_detected, self.include_legacy)
+            by_rel = {entry["rel"]: entry for entry in entries}
+            self.orphan_files = [by_rel[e["rel"]] for e in self.orphan_files if e["rel"] in by_rel]
+            self.legacy_unmatched_files = [by_rel[e["rel"]] for e in self.legacy_unmatched_files if e["rel"] in by_rel]
+            self.all_files = entries
+            self.by_md5 = by_md5
+            self.disk_summary = summary
+            self.storage_audit_cache = None
+            self._clear_dedup_plan()
+            matched = len(self.md5_chats.keys() & by_md5.keys()) if self.chat_ready else 0
+            self._set_progress(
+                phase="ready", percent=100.0, stage_label="索引就绪",
+                detail=f'共 {summary["total_files"]:,} 个文件 · {summary["total_bytes"] / (1024**3):.2f} GB',
+                files_scanned=summary["total_files"], bytes_scanned=summary["total_bytes"], matched_md5s=matched,
+            )
+            return True
+
     def ensure_disk_index(self):
         with self.lock:
             if self.disk_ready:
@@ -588,18 +687,6 @@ class MediaState:
             legacy_detected = self._detect_legacy_dirs()
             scan_legacy = bool(self.include_legacy and legacy_detected)
             all_files: list[dict] = []
-            legacy_all_files: list[dict] = []
-            by_md5: dict[str, list[dict]] = defaultdict(list)
-            cat_stats = {f: {"bytes": 0, "files": 0} for f in ALL_FOLDERS}
-            pic_sub = {"ori_bytes": 0, "ori_files": 0, "thumb_bytes": 0, "thumb_files": 0}
-            month_stats: dict[str, dict] = defaultdict(
-                lambda: {"month": "", "bytes": 0, "files": 0, "Pic": 0, "Video": 0, "Emoji": 0, "File": 0, "Ptt": 0}
-            )
-            nt_total_bytes = 0
-            nt_total_files = 0
-            legacy_total_bytes = 0
-            legacy_total_files = 0
-
             nt_data_str = str(nt_data)
             prefix_len = len(nt_data_str.rstrip("\\/")) + 1
             legacy_root_str = str(self.legacy_root)
@@ -669,7 +756,7 @@ class MediaState:
                         continue
 
             def _record_file(folder: str, entry_path: str, fname: str, cur_month: str, in_ori: bool, in_thumb: bool, st: os.stat_result):
-                nonlocal scanned_files, scanned_bytes, nt_total_files, nt_total_bytes
+                nonlocal scanned_files, scanned_bytes
                 rel = entry_path[prefix_len:].replace("\\", "/")
                 dot = fname.rfind(".")
                 stem = fname[:dot] if dot > 0 else fname
@@ -720,30 +807,11 @@ class MediaState:
                     "legacy_bucket": "",
                 }
                 all_files.append(meta)
-                if md5:
-                    by_md5[md5].append(meta)
-                cat_stats[folder]["bytes"] += size
-                cat_stats[folder]["files"] += 1
-                if folder == "Pic":
-                    if variant == "ori":
-                        pic_sub["ori_bytes"] += size
-                        pic_sub["ori_files"] += 1
-                    else:
-                        pic_sub["thumb_bytes"] += size
-                        pic_sub["thumb_files"] += 1
-                mkey = cur_month or "未分月"
-                ms = month_stats[mkey]
-                ms["month"] = mkey
-                ms["bytes"] += size
-                ms["files"] += 1
-                ms[folder] += size
                 scanned_files += 1
                 scanned_bytes += size
-                nt_total_files += 1
-                nt_total_bytes += size
 
             def _record_legacy_file(legacy_dir: str, entry_path: str, fname: str, st: os.stat_result):
-                nonlocal scanned_files, scanned_bytes, legacy_total_files, legacy_total_bytes
+                nonlocal scanned_files, scanned_bytes
                 raw_sub = entry_path[legacy_prefix_len:].replace("\\", "/")
                 rel = LEGACY_PREFIX + raw_sub
                 inner_sub = raw_sub[len(legacy_dir) + 1:] if raw_sub.startswith(legacy_dir + "/") else fname
@@ -797,28 +865,8 @@ class MediaState:
                     "legacy_bucket": bucket,
                 }
                 all_files.append(meta)
-                legacy_all_files.append(meta)
-                if md5:
-                    by_md5[md5].append(meta)
-                cat_stats[folder]["bytes"] += size
-                cat_stats[folder]["files"] += 1
-                if folder == "Pic":
-                    if variant == "ori":
-                        pic_sub["ori_bytes"] += size
-                        pic_sub["ori_files"] += 1
-                    else:
-                        pic_sub["thumb_bytes"] += size
-                        pic_sub["thumb_files"] += 1
-                mkey = cur_month or "未分月"
-                ms = month_stats[mkey]
-                ms["month"] = mkey
-                ms["bytes"] += size
-                ms["files"] += 1
-                ms[folder] += size
                 scanned_files += 1
                 scanned_bytes += size
-                legacy_total_files += 1
-                legacy_total_bytes += size
 
             for folder, entry in root_files_to_scan:
                 try:
@@ -923,67 +971,41 @@ class MediaState:
                         except OSError:
                             continue
 
-            total_bytes = sum(v["bytes"] for v in cat_stats.values())
-            total_files = sum(v["files"] for v in cat_stats.values())
-            hardlink_saved_bytes = 0
-            hardlink_merged_files = 0
-            # On Windows, DirEntry.stat() does not populate st_ino; only probe lstat on size-colliding files
-            # once hardlink deduplication has been used in this workspace (zero startup overhead otherwise).
-            if (self.work / "dedup-hardlink.csv").is_file():
-                by_sz_probe: dict[int, list[dict]] = defaultdict(list)
-                for item in all_files:
-                    if item["bytes"] >= 4096:
-                        by_sz_probe[item["bytes"]].append(item)
-                for sz, grp in by_sz_probe.items():
-                    if len(grp) < 2:
+            # Windows DirEntry.stat() lacks inode IDs. Probe only sizes
+            # that occur more than once, since hardlinks must share a size.
+            by_size: dict[int, list[dict]] = defaultdict(list)
+            for entry in all_files:
+                by_size[entry["bytes"]].append(entry)
+            for entries in by_size.values():
+                if len(entries) < 2:
+                    continue
+                by_inode: dict[tuple[int, int], list[dict]] = defaultdict(list)
+                for entry in entries:
+                    try:
+                        full, _, _ = self.resolve_rel_path(entry["rel"])
+                        info = full.lstat()
+                        if info.st_ino and info.st_size == entry["bytes"] and not is_reparse(info):
+                            by_inode[info.st_dev, info.st_ino].append(entry)
+                    except (OSError, ValueError):
                         continue
-                    seen_keys: dict[tuple[int, int], list[dict]] = defaultdict(list)
-                    for item in grp:
-                        try:
-                            full_p, _, _ = self.resolve_rel_path(item["rel"], strict=False)
-                            lst = full_p.lstat()
-                            if lst.st_ino:
-                                key = (lst.st_dev, lst.st_ino)
-                                item["inode_key"] = f"{lst.st_dev}:{lst.st_ino}"
-                                if key in seen_keys:
-                                    hardlink_saved_bytes += sz
-                                    hardlink_merged_files += 1
-                                seen_keys[key].append(item)
-                        except (OSError, ValueError):
-                            continue
-                    for key, members in seen_keys.items():
-                        if len(members) > 1:
-                            for m_item in members:
-                                m_item["is_hardlinked"] = True
-            physical_bytes = max(0, total_bytes - hardlink_saved_bytes)
-            months_sorted = sorted(
-                month_stats.values(),
-                key=lambda x: (x["month"] != "未分月", x["month"]),
-                reverse=True,
-            )
-            legacy_all_files.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+                for (dev, ino), members in by_inode.items():
+                    if len(members) > 1:
+                        for entry in members:
+                            entry["inode_key"] = f"{dev}:{ino}"
+                            entry["is_hardlinked"] = True
 
+            by_md5, summary = self._summarize_disk_files(all_files, legacy_detected, self.include_legacy)
+            legacy_all_files = sorted(
+                (entry for entry in all_files if entry["source"] == "qq9"),
+                key=lambda entry: (-entry["bytes"], -entry["mtime"]),
+            )
+            total_files, total_bytes = summary["total_files"], summary["total_bytes"]
             with self.lock:
                 self.all_files = all_files
                 self.by_md5 = by_md5
                 self.legacy_detected = legacy_detected
                 self.legacy_unmatched_files = legacy_all_files
-                self.disk_summary = {
-                    "total_bytes": total_bytes,
-                    "physical_bytes": physical_bytes,
-                    "hardlink_saved_bytes": hardlink_saved_bytes,
-                    "hardlink_merged_files": hardlink_merged_files,
-                    "total_files": total_files,
-                    "nt_total_bytes": nt_total_bytes,
-                    "nt_total_files": nt_total_files,
-                    "legacy_detected": legacy_detected,
-                    "include_legacy": self.include_legacy,
-                    "legacy_total_bytes": legacy_total_bytes,
-                    "legacy_total_files": legacy_total_files,
-                    "categories": cat_stats,
-                    "pic_breakdown": pic_sub,
-                    "months": months_sorted,
-                }
+                self.disk_summary = summary
                 self.disk_ready = True
                 self.disk_built_at = time.time()
 
@@ -1015,7 +1037,8 @@ class MediaState:
             args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
             try:
                 folder, _ = snapshot(args, fresh=False)
-                index_keys = set(self.by_md5.keys())
+                with self.lock:
+                    index_keys = set(self.by_md5)
                 index_raw16: dict[bytes, str] = {}
                 for _h in index_keys:
                     if len(_h) == 32:
@@ -1128,19 +1151,19 @@ class MediaState:
                 g_names = {str(k): v for k, v in group_names(folder / "group_info.plain.db").items()}
                 f_names = friend_names(folder / "profile_info.plain.db")
 
-                orphans = [
-                    f for f in self.all_files
-                    if f.get("source", "nt") == "nt" and f["md5"] and f["md5"] not in referenced_md5s
-                ]
-                orphans.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
-
-                legacy_unmatched = [
-                    f for f in self.all_files
-                    if f.get("source") == "qq9" and (not f["md5"] or f["md5"] not in referenced_md5s)
-                ]
-                legacy_unmatched.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
-
                 with self.lock:
+                    orphans = [
+                        f for f in self.all_files
+                        if f.get("source", "nt") == "nt" and f["md5"] and f["md5"] not in referenced_md5s
+                    ]
+                    orphans.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+
+                    legacy_unmatched = [
+                        f for f in self.all_files
+                        if f.get("source") == "qq9" and (not f["md5"] or f["md5"] not in referenced_md5s)
+                    ]
+                    legacy_unmatched.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+
                     self.md5_chats = md5_chats
                     self.chat_md5s = chat_md5s
                     self.group_meta = g_names
@@ -1178,13 +1201,17 @@ class MediaState:
             out["chat_ready"] = self.chat_ready
             out["chat_error"] = self.chat_error
             if self.chat_ready:
-                groups_cnt = sum(1 for k, _ in self.chat_md5s if k == "group")
-                friends_cnt = sum(1 for k, _ in self.chat_md5s if k == "friend")
+                indexed_md5s = self.by_md5.keys()
+                groups_cnt = friends_cnt = 0
+                for (kind, _), hashes in self.chat_md5s.items():
+                    if not indexed_md5s.isdisjoint(hashes):
+                        groups_cnt += kind == "group"
+                        friends_cnt += kind == "friend"
                 out["groups_count"] = groups_cnt
                 out["friends_count"] = friends_cnt
                 out["orphan_bytes"] = sum(f["bytes"] for f in self.orphan_files)
                 out["orphan_files"] = len(self.orphan_files)
-                out["referenced_md5s"] = len(self.md5_chats)
+                out["referenced_md5s"] = len(indexed_md5s & self.md5_chats.keys())
             else:
                 out["groups_count"] = 0
                 out["friends_count"] = 0
@@ -1890,8 +1917,11 @@ class MediaState:
         return any(it.get("type") in ("chat", "orphans", "month_chat") for it in items)
 
     def _resolve_unified_candidates(
-        self, items: list[dict], exclude_rels: list[str] | None
-    ) -> tuple[list[dict], set[tuple[str, str]], dict[str, int | bool]]:
+        self,
+        items: list[dict],
+        exclude_rels: list[str] | None = None,
+        protected_chats: list[str] | None = None,
+    ) -> tuple[list[dict], set[tuple[str, str]], dict]:
         """Resolve the selection against the current indexes while the caller holds self.lock."""
         global_excluded: set[str] = {str(r) for r in (exclude_rels or []) if r}
         all_selected_chats: set[tuple[str, str]] = set()
@@ -1906,6 +1936,12 @@ class MediaState:
                 return file_variant.startswith("thumb")
             return True
 
+        protected_chat_keys: set[tuple[str, str]] = set()
+        for token in protected_chats or []:
+            kind, _, chat_id = token.partition(":")
+            if kind in ("group", "friend") and chat_id:
+                protected_chat_keys.add((kind, chat_id))
+        shielded_entries: list[tuple[dict, set[tuple[str, str]]]] = []
         seen_rel: set[str] = set()
         protected_set: set[str] = set()
         forced_shared_md5s: set[str] = set()
@@ -1915,6 +1951,19 @@ class MediaState:
         manual_shared_count = 0
         candidates: list[dict] = []
         has_orphans = False
+
+        def add_candidate(entry: dict) -> bool:
+            rel = entry["rel"]
+            if rel in seen_rel:
+                return False
+            seen_rel.add(rel)
+            if protected_chat_keys and self.chat_ready and entry["md5"]:
+                refs = self.md5_chats.get(entry["md5"], set()) & protected_chat_keys
+                if refs:
+                    shielded_entries.append((entry, refs))
+                    return False
+            candidates.append(entry)
+            return True
 
         by_rel: dict[str, dict] | None = None
         if any(it.get("type") == "files" for it in items):
@@ -1929,12 +1978,10 @@ class MediaState:
                 for rel_raw in it.get("rels") or []:
                     rel = str(rel_raw)
                     e = by_rel.get(rel)
-                    if not e or rel in seen_rel:
+                    if not e or not add_candidate(e):
                         continue
                     if self.chat_ready and e["md5"] and len(self.md5_chats.get(e["md5"], ())) > 1:
                         manual_shared_count += 1
-                    seen_rel.add(rel)
-                    candidates.append(e)
                 continue
 
             folders = {f for f in (it.get("folders") or ALL_FOLDERS) if f in ALL_FOLDERS}
@@ -1972,13 +2019,10 @@ class MediaState:
                         if e["rel"] in item_excluded:
                             excluded_hits.add(e["rel"])
                             continue
-                        if e["rel"] not in seen_rel:
-                            seen_rel.add(e["rel"])
-                            candidates.append(e)
-                            if cross_chat_shared:
-                                forced_shared_md5s.add(h)
-                                forced_shared_files += 1
-                                forced_shared_bytes += e["bytes"]
+                        if add_candidate(e) and cross_chat_shared:
+                            forced_shared_md5s.add(h)
+                            forced_shared_files += 1
+                            forced_shared_bytes += e["bytes"]
 
             elif rtype == "month":
                 m_target = str(it.get("month") or "")
@@ -1992,9 +2036,7 @@ class MediaState:
                     if e["rel"] in item_excluded:
                         excluded_hits.add(e["rel"])
                         continue
-                    if e["rel"] not in seen_rel:
-                        seen_rel.add(e["rel"])
-                        candidates.append(e)
+                    add_candidate(e)
 
             elif rtype == "month_chat":
                 m_target = str(it.get("month") or "")
@@ -2010,9 +2052,7 @@ class MediaState:
                         if e["rel"] in item_excluded:
                             excluded_hits.add(e["rel"])
                             continue
-                        if e["rel"] not in seen_rel:
-                            seen_rel.add(e["rel"])
-                            candidates.append(e)
+                        add_candidate(e)
                 elif ck == "legacy_unmatched":
                     for e in self.legacy_unmatched_files:
                         if (e["month"] or "未分月") != m_target:
@@ -2022,9 +2062,7 @@ class MediaState:
                         if e["rel"] in item_excluded:
                             excluded_hits.add(e["rel"])
                             continue
-                        if e["rel"] not in seen_rel:
-                            seen_rel.add(e["rel"])
-                            candidates.append(e)
+                        add_candidate(e)
 
             elif rtype == "orphans":
                 has_orphans = True
@@ -2036,9 +2074,7 @@ class MediaState:
                     if e["rel"] in item_excluded:
                         excluded_hits.add(e["rel"])
                         continue
-                    if e["rel"] not in seen_rel:
-                        seen_rel.add(e["rel"])
-                        candidates.append(e)
+                    add_candidate(e)
 
             elif rtype == "legacy_unmatched":
                 want_bucket = str(it.get("bucket") or "all")
@@ -2052,9 +2088,7 @@ class MediaState:
                     if e["rel"] in item_excluded:
                         excluded_hits.add(e["rel"])
                         continue
-                    if e["rel"] not in seen_rel:
-                        seen_rel.add(e["rel"])
-                        candidates.append(e)
+                    add_candidate(e)
 
         return candidates, all_selected_chats, {
             "protected_shared_md5s": len(protected_set - forced_shared_md5s),
@@ -2064,6 +2098,10 @@ class MediaState:
             "excluded_count": len(excluded_hits),
             "manual_shared_count": manual_shared_count,
             "has_orphans": has_orphans,
+            "shielded_files": len(shielded_entries),
+            "shielded_bytes": sum(entry["bytes"] for entry, _ in shielded_entries),
+            "shielded_md5s": len({entry["md5"] for entry, _ in shielded_entries}),
+            "shielded_entries": shielded_entries,
         }
 
     def compute_plan_impact(
@@ -2071,6 +2109,7 @@ class MediaState:
         items: list[dict],
         exclude_rels: list[str] | None = None,
         sidebar_folders: set[str] | None = None,
+        protected_chats: list[str] | None = None,
     ) -> dict:
         """Summarize the plan using only the current in-memory indexes."""
         impact = {
@@ -2084,18 +2123,33 @@ class MediaState:
             "forced_shared_bytes": 0,
             "protected_shared_md5s": 0,
             "by_chat": {},
+            "shielded_files": 0,
+            "shielded_bytes": 0,
+            "shielded_md5s": 0,
+            "shielded_by_chat": {},
         }
         if not items:
             return impact
 
         with self.lock:
-            if not self.chat_ready and self._unified_plan_needs_chat(items):
+            if not self.chat_ready and (protected_chats or self._unified_plan_needs_chat(items)):
                 return impact
 
-            candidates, direct_chats, stats = self._resolve_unified_candidates(items, exclude_rels)
+            candidates, direct_chats, stats = self._resolve_unified_candidates(items, exclude_rels, protected_chats)
             impact["total_files"] = len(candidates)
-            for key in ("forced_shared_md5s", "forced_shared_files", "forced_shared_bytes", "protected_shared_md5s"):
+            for key in (
+                "forced_shared_md5s", "forced_shared_files", "forced_shared_bytes", "protected_shared_md5s",
+                "shielded_files", "shielded_bytes", "shielded_md5s",
+            ):
                 impact[key] = stats[key]
+            shielded_by_chat = impact["shielded_by_chat"]
+            for entry, refs in stats["shielded_entries"]:
+                if sidebar_folders and entry["folder"] not in sidebar_folders:
+                    continue
+                for kind, chat_id in sorted(refs):
+                    chat = shielded_by_chat.setdefault(f"{kind}:{chat_id}", {"files": 0, "bytes": 0})
+                    chat["files"] += 1
+                    chat["bytes"] += entry["bytes"]
             by_chat = impact["by_chat"]
 
             for entry in candidates:
@@ -2128,14 +2182,19 @@ class MediaState:
 
         return impact
 
-    def generate_unified_plan(self, items: list[dict], exclude_rels: list[str] | None = None) -> dict:
+    def generate_unified_plan(
+        self,
+        items: list[dict],
+        exclude_rels: list[str] | None = None,
+        protected_chats: list[str] | None = None,
+    ) -> dict:
         if check_qq_running():
             raise ValueError("检测到 QQ 正在运行，生成安全清理计划前请先退出 QQ。")
         if not items:
             raise ValueError("清理计划为空，请先添加至少一项。")
 
         self.ensure_disk_index()
-        needs_chat = self._unified_plan_needs_chat(items)
+        needs_chat = bool(protected_chats) or self._unified_plan_needs_chat(items)
         has_legacy_rule = any(it.get("type") == "legacy_unmatched" for it in items)
         if needs_chat:
             self.ensure_chat_index()
@@ -2146,7 +2205,9 @@ class MediaState:
 
         skipped_info: list[str] = []
         with self.lock:
-            candidates, _, stats = self._resolve_unified_candidates(items, exclude_rels)
+            if protected_chats and not self.chat_ready:
+                raise ValueError("保护会话需要先解锁聊天数据库快照。")
+            candidates, _, stats = self._resolve_unified_candidates(items, exclude_rels, protected_chats)
             if stats["has_orphans"]:
                 snap_file = self.work / "snapshot.json"
                 if snap_file.is_file():
@@ -2217,6 +2278,11 @@ class MediaState:
         banner = f"统一清理计划预览：合并了 {len(items)} 条计划项（已自动去重）。"
         if protected_cnt > 0:
             banner += f" 已自动保护 {protected_cnt:,} 个被未选中会话共用的 MD5 文件。"
+        if stats["shielded_files"]:
+            banner += (
+                f' 已按「保护会话」锁定保留 {stats["shielded_files"]:,} 个关联文件'
+                f'（涉及 {stats["shielded_md5s"]:,} 个 MD5）。'
+            )
         if excluded_count:
             banner += f" 已按单张微调排除保留 {excluded_count:,} 个文件。"
         if legacy_count > 0:
@@ -2242,6 +2308,9 @@ class MediaState:
             "forced_shared_md5s": forced_shared_md5s,
             "forced_shared_files": forced_shared_files,
             "forced_shared_bytes": forced_shared_bytes,
+            "shielded_files": stats["shielded_files"],
+            "shielded_bytes": stats["shielded_bytes"],
+            "shielded_md5s": stats["shielded_md5s"],
             "excluded_count": excluded_count,
             "skipped_groups": skipped_info,
             "banner": banner,
@@ -2445,7 +2514,23 @@ class MediaState:
             "csv_path": str(csv_path),
         }
 
+    def _refresh_after_delete(self, deleted_rels: set[str]) -> bool:
+        try:
+            if self.apply_subtractive_delete(deleted_rels):
+                return True
+        except Exception:
+            pass
+        self.invalidate()
+        return False
+
     def apply_plan_delete(self) -> dict:
+        with self._disk_build_lock, self._chat_build_lock, self.lock:
+            with self._dedup_lock:
+                if self.dedup_job["phase"] == "applying":
+                    raise ValueError("硬链接合并正在进行，请完成后再执行删除。")
+            return self._apply_plan_delete_locked()
+
+    def _apply_plan_delete_locked(self) -> dict:
         if check_qq_running():
             raise ValueError("检测到 QQ 正在运行，执行物理删除前必须先彻底退出 QQ。")
         meta_path = self.work / "cleanup-plan.json"
@@ -2490,30 +2575,39 @@ class MediaState:
                 ver = [int(row[k]) for k in ("bytes", "mtime_ns", "device", "inode")]
                 if is_reparse(info) or not stat.S_ISREG(info.st_mode) or file_version(info) != ver:
                     raise ValueError(f"文件自预览后发生变化，已中止: {p}")
-                targets.append((p, ver))
+                rel = Path(*parts).as_posix()
+                if base_root == legacy_root:
+                    rel = LEGACY_PREFIX + rel
+                targets.append((p, ver, rel))
 
             log_path = self.work / "deleted.csv"
             deleted_files = 0
             deleted_bytes = 0
-            with log_path.open("w", encoding="utf-8-sig", newline="") as out:
-                writer = csv.writer(out)
-                writer.writerow(("path", "bytes"))
-                for p, ver in targets:
-                    info = p.lstat()
-                    if is_reparse(info) or not stat.S_ISREG(info.st_mode) or file_version(info) != ver:
-                        raise ValueError(f"文件状态变化，已中止: {p}")
-                    p.unlink()
-                    writer.writerow((str(p), ver[0]))
-                    out.flush()
-                    deleted_files += 1
-                    deleted_bytes += ver[0]
-            self.invalidate()
+            deleted_rels: set[str] = set()
+            meta_path.unlink()
+            try:
+                with log_path.open("w", encoding="utf-8-sig", newline="") as out:
+                    writer = csv.writer(out)
+                    writer.writerow(("path", "bytes"))
+                    for p, ver, rel in targets:
+                        info = p.lstat()
+                        if is_reparse(info) or not stat.S_ISREG(info.st_mode) or file_version(info) != ver:
+                            raise ValueError(f"文件状态变化，已中止: {p}")
+                        p.unlink()
+                        deleted_rels.add(rel)
+                        writer.writerow((str(p), ver[0]))
+                        out.flush()
+                        deleted_files += 1
+                        deleted_bytes += ver[0]
+            finally:
+                incremental_updated = self._refresh_after_delete(deleted_rels) if deleted_rels else False
             return {
                 "ok": True,
                 "deleted_files": deleted_files,
                 "deleted_bytes": deleted_bytes,
                 "log_path": str(log_path),
                 "output": f"Deleted {deleted_files} files.",
+                "incremental_updated": incremental_updated,
             }
 
         cmd = _plan_cmd_prefix() + [
@@ -2525,23 +2619,46 @@ class MediaState:
             "--apply",
         ]
         res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        meta_path.unlink(missing_ok=True)
         if res.returncode != 0:
+            # The subprocess may have removed files before reporting an error.
+            self._refresh_after_delete(set())
             raise ValueError((res.stderr or res.stdout).strip())
-        self.invalidate()
+
         log_path = self.work / "deleted.csv"
-        deleted_files = 0
-        deleted_bytes = 0
-        if log_path.is_file():
+        deleted_files = deleted_bytes = 0
+        deleted_rels = set()
+        nt_root = (self.ntqq / "nt_data").resolve()
+        try:
             with log_path.open("r", encoding="utf-8-sig", newline="") as f:
                 for row in csv.DictReader(f):
                     deleted_files += 1
                     deleted_bytes += int(row["bytes"])
+                    path = Path(row["path"])
+                    try:
+                        if path.is_relative_to(nt_root):
+                            rel = path.relative_to(nt_root).as_posix()
+                        else:
+                            rel = LEGACY_PREFIX + path.relative_to(self.legacy_root).as_posix()
+                        self.resolve_rel_path(rel)
+                        deleted_rels.add(rel)
+                    except ValueError:
+                        continue
+        except (OSError, ValueError, KeyError, csv.Error):
+            self._refresh_after_delete(set())
+            raise
+        incremental_updated = False
+        if deleted_files:
+            incremental_updated = self._refresh_after_delete(
+                deleted_rels if len(deleted_rels) == deleted_files else set()
+            )
         return {
             "ok": True,
             "deleted_files": deleted_files,
             "deleted_bytes": deleted_bytes,
             "log_path": str(log_path),
             "output": res.stdout.strip(),
+            "incremental_updated": incremental_updated,
         }
 
     def _set_dedup_progress(self, **kwargs):
@@ -2586,7 +2703,8 @@ class MediaState:
             try:
                 self.ensure_disk_index()
                 with self.lock:
-                    snapshot_files = list(self.all_files)
+                    indexed_files = self.all_files
+                    snapshot_files = list(indexed_files)
                     already_saved = int(self.disk_summary.get("hardlink_saved_bytes", 0))
                     already_merged = int(self.disk_summary.get("hardlink_merged_files", 0))
 
@@ -2833,22 +2951,24 @@ class MediaState:
                     "by_folder": dict(by_folder_waste),
                 }
 
-                with self._dedup_lock:
+                with self.lock, self._dedup_lock:
+                    if self.all_files is not indexed_files:
+                        raise ValueError("媒体索引已更新，请重新扫描重复文件。")
                     self.dedup_plan = {
                         "digest": plan_digest,
                         "pairs": plan_pairs,
                         "summary": summary,
                     }
-                self._set_dedup_progress(
-                    phase="ready",
-                    percent=100.0,
-                    stage_label="SHA-256 精确校验完成",
-                    detail=f"发现 {total_groups:,} 组完全相同文件（{total_redundant_copies:,} 份冗余副本），可无损释放 {total_waste_bytes / (1024**3):.2f} GB",
-                    summary=summary,
-                    sample_groups=group_records[:60],
-                    plan_digest=plan_digest,
-                    error=None,
-                )
+                    self._set_dedup_progress(
+                        phase="ready",
+                        percent=100.0,
+                        stage_label="SHA-256 精确校验完成",
+                        detail=f"发现 {total_groups:,} 组完全相同文件（{total_redundant_copies:,} 份冗余副本），可无损释放 {total_waste_bytes / (1024**3):.2f} GB",
+                        summary=summary,
+                        sample_groups=group_records[:60],
+                        plan_digest=plan_digest,
+                        error=None,
+                    )
             except Exception as exc:
                 self._set_dedup_progress(
                     phase="error",
@@ -2862,7 +2982,7 @@ class MediaState:
     def start_dedup_apply(self, plan_digest: str) -> dict:
         if check_qq_running():
             return {"ok": False, "error": "检测到 QQ 正在运行，执行 NTFS 硬链接无损合并前请先从托盘彻底退出 QQ。"}
-        with self._dedup_lock:
+        with self.lock, self._dedup_lock:
             if self.dedup_job.get("phase") in ("scanning", "applying"):
                 return {"ok": False, "error": "已有去重任务正在运行中，请稍候。"}
             plan = self.dedup_plan
@@ -3005,6 +3125,7 @@ class MediaState:
         with self.lock:
             if self.storage_audit_cache is not None and not force:
                 return dict(self.storage_audit_cache)
+            indexed_files = self.all_files
             include_legacy = self.include_legacy
             managed_logical = int(self.disk_summary.get("total_bytes", 0))
             managed_physical = int(self.disk_summary.get("physical_bytes", managed_logical))
@@ -3139,7 +3260,8 @@ class MediaState:
             "items": items,
         }
         with self.lock:
-            self.storage_audit_cache = result
+            if self.all_files is indexed_files:
+                self.storage_audit_cache = result
         return dict(result)
 
     def _load_user_config(self) -> dict:
@@ -4324,6 +4446,9 @@ def make_handler(state: MediaState, csrf_token: str):
                     items = body.get("items", [])
                     exclude_rels = body.get("exclude_rels", [])
                     folders = body.get("folders")
+                    protected_chats = body.get("protected_chats", [])
+                    if not isinstance(protected_chats, list) or not all(isinstance(chat, str) for chat in protected_chats):
+                        raise ValueError("protected_chats must be a list of strings")
                     if not isinstance(items, list):
                         raise ValueError("items must be a list")
                     sidebar_folders = None
@@ -4333,6 +4458,7 @@ def make_handler(state: MediaState, csrf_token: str):
                         items,
                         exclude_rels=exclude_rels if isinstance(exclude_rels, list) else [],
                         sidebar_folders=sidebar_folders,
+                        protected_chats=protected_chats,
                     )
                     self._send_json(200, res)
                 except Exception as exc:
@@ -4343,9 +4469,16 @@ def make_handler(state: MediaState, csrf_token: str):
                 try:
                     items = body.get("items", [])
                     exclude_rels = body.get("exclude_rels", [])
+                    protected_chats = body.get("protected_chats", [])
+                    if not isinstance(protected_chats, list) or not all(isinstance(chat, str) for chat in protected_chats):
+                        raise ValueError("protected_chats must be a list of strings")
                     if not isinstance(items, list):
                         raise ValueError("items must be a list")
-                    res = state.generate_unified_plan(items, exclude_rels=exclude_rels if isinstance(exclude_rels, list) else [])
+                    res = state.generate_unified_plan(
+                        items,
+                        exclude_rels=exclude_rels if isinstance(exclude_rels, list) else [],
+                        protected_chats=protected_chats,
+                    )
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
