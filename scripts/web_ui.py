@@ -331,6 +331,7 @@ class MediaState:
             "started_at": 0.0,
             "elapsed_sec": 0.0,
         }
+        self.storage_audit_cache: dict | None = None
 
     def _detect_legacy_dirs(self) -> bool:
         try:
@@ -439,6 +440,7 @@ class MediaState:
             self.orphan_files = []
             self.legacy_unmatched_files = []
             self.legacy_detected = self._detect_legacy_dirs()
+            self.storage_audit_cache = None
         with self._progress_lock:
             self.index_progress.update({
                 "phase": "idle",
@@ -861,20 +863,24 @@ class MediaState:
                 for sz, grp in by_sz_probe.items():
                     if len(grp) < 2:
                         continue
-                    seen_keys: set[tuple[int, int]] = set()
+                    seen_keys: dict[tuple[int, int], list[dict]] = defaultdict(list)
                     for item in grp:
                         try:
                             full_p, _, _ = self.resolve_rel_path(item["rel"], strict=False)
                             lst = full_p.lstat()
                             if lst.st_ino:
                                 key = (lst.st_dev, lst.st_ino)
+                                item["inode_key"] = f"{lst.st_dev}:{lst.st_ino}"
                                 if key in seen_keys:
                                     hardlink_saved_bytes += sz
                                     hardlink_merged_files += 1
-                                else:
-                                    seen_keys.add(key)
+                                seen_keys[key].append(item)
                         except (OSError, ValueError):
                             continue
+                    for key, members in seen_keys.items():
+                        if len(members) > 1:
+                            for m_item in members:
+                                m_item["is_hardlinked"] = True
             physical_bytes = max(0, total_bytes - hardlink_saved_bytes)
             months_sorted = sorted(
                 month_stats.values(),
@@ -1332,6 +1338,7 @@ class MediaState:
         month_chats: str = "",
         chats: str = "",
         chat_months: str = "",
+        collapse_dups: bool = False,
     ) -> dict:
         self.ensure_disk_index()
         if kind in ("group", "friend", "orphan", "legacy_unmatched", "multi_months", "multi_chats", "disk"):
@@ -1514,16 +1521,52 @@ class MediaState:
             else:
                 filtered_raw.sort(key=lambda t: (-t[0]["bytes"], -t[0]["mtime"]))
 
-            total = len(filtered_raw)
+            raw_total = len(filtered_raw)
             total_bytes = sum(t[0]["bytes"] for t in filtered_raw)
             unique_bytes = sum(t[0]["bytes"] for t in filtered_raw if t[2])
-            page_raw = filtered_raw[offset : offset + limit]
+
+            collapsed_meta: list[tuple[dict, int, bool, list[str], int, bool]] = []
+            if collapse_dups:
+                group_order: list[tuple] = []
+                group_map: dict[tuple, list[tuple[dict, int, bool]]] = {}
+                for tup in filtered_raw:
+                    e = tup[0]
+                    if e.get("inode_key"):
+                        ckey: tuple = ("ino", e["inode_key"])
+                    elif e["md5"] and e["bytes"] > 0:
+                        ckey = ("md5", e["md5"], e["bytes"])
+                    else:
+                        ckey = ("rel", e["rel"])
+                    if ckey not in group_map:
+                        group_map[ckey] = [tup]
+                        group_order.append(ckey)
+                    else:
+                        group_map[ckey].append(tup)
+                for ckey in group_order:
+                    grp = group_map[ckey]
+                    rep_e, rep_sc, rep_uniq = grp[0]
+                    rels = [x[0]["rel"] for x in grp[:100]]
+                    is_hl = bool(
+                        len(grp) > 1
+                        and rep_e.get("inode_key")
+                        and all(x[0].get("inode_key") == rep_e.get("inode_key") for x in grp)
+                    )
+                    collapsed_meta.append((rep_e, rep_sc, rep_uniq, rels, len(grp), is_hl))
+            else:
+                for rep_e, rep_sc, rep_uniq in filtered_raw:
+                    collapsed_meta.append((rep_e, rep_sc, rep_uniq, [rep_e["rel"]], 1, False))
+
+            total = len(collapsed_meta)
+            page_raw = collapsed_meta[offset : offset + limit]
 
             page = []
-            for e, sc, uniq in page_raw:
+            for e, sc, uniq, c_rels, c_cnt, c_hl in page_raw:
                 item = dict(e)
                 item["shared_count"] = sc
                 item["is_unique"] = uniq
+                item["collapsed_count"] = c_cnt
+                item["collapsed_rels"] = c_rels
+                item["collapsed_hardlinked"] = c_hl
                 if e["media_kind"] == "image":
                     try:
                         img_path, _, _ = self.resolve_rel_path(e["rel"], strict=False)
@@ -1543,6 +1586,8 @@ class MediaState:
         return {
             "items": page,
             "total": total,
+            "raw_total": raw_total,
+            "collapsed_hidden": max(0, raw_total - total),
             "total_bytes": total_bytes,
             "unique_bytes": unique_bytes,
             "offset": offset,
@@ -2772,6 +2817,343 @@ class MediaState:
         threading.Thread(target=_apply_worker, daemon=True).start()
         return {"ok": True}
 
+    def get_storage_audit(self, force: bool = False) -> dict:
+        """Audit the full QQ account directory and explain differences vs Web UI managed totals."""
+        self.ensure_disk_index()
+        with self.lock:
+            if self.storage_audit_cache is not None and not force:
+                return dict(self.storage_audit_cache)
+            include_legacy = self.include_legacy
+            managed_logical = int(self.disk_summary.get("total_bytes", 0))
+            managed_physical = int(self.disk_summary.get("physical_bytes", managed_logical))
+            hardlink_saved = int(self.disk_summary.get("hardlink_saved_bytes", 0))
+            hardlink_merged = int(self.disk_summary.get("hardlink_merged_files", 0))
+            account_root = self.ntqq.parent
+
+        def _dir_walk_sum(target: Path) -> tuple[int, int]:
+            try:
+                st0 = target.lstat()
+            except OSError:
+                return 0, 0
+            if is_reparse(st0):
+                return 0, 0
+            if stat.S_ISREG(st0.st_mode):
+                return st0.st_size, 1
+            if not stat.S_ISDIR(st0.st_mode):
+                return 0, 0
+            tot_b = 0
+            tot_f = 0
+            stack = [str(target)]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            try:
+                                st = entry.stat(follow_symlinks=False)
+                            except OSError:
+                                continue
+                            if is_reparse(st):
+                                continue
+                            if stat.S_ISDIR(st.st_mode):
+                                stack.append(entry.path)
+                            elif stat.S_ISREG(st.st_mode):
+                                tot_b += st.st_size
+                                tot_f += 1
+                except OSError:
+                    continue
+            return tot_b, tot_f
+
+        raw_unmanaged: list[tuple[str, Path, int, int, bool]] = []
+        explorer_total_bytes = 0
+        explorer_total_files = 0
+        managed_scan_bytes = 0
+
+        try:
+            with os.scandir(str(account_root)) as top_it:
+                for entry in top_it:
+                    p = Path(entry.path)
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if is_reparse(st):
+                        continue
+                    name = entry.name
+                    if stat.S_ISREG(st.st_mode):
+                        explorer_total_bytes += st.st_size
+                        explorer_total_files += 1
+                        raw_unmanaged.append((name, p, st.st_size, 1, False))
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        continue
+                    if name.lower() == "nt_qq":
+                        with os.scandir(str(p)) as nt_it:
+                            for sub in nt_it:
+                                sp = Path(sub.path)
+                                if sub.name.lower() == "nt_data" and sub.is_dir(follow_symlinks=False):
+                                    with os.scandir(str(sp)) as nd_it:
+                                        for nd in nd_it:
+                                            np = Path(nd.path)
+                                            nb, nf = _dir_walk_sum(np)
+                                            explorer_total_bytes += nb
+                                            explorer_total_files += nf
+                                            if nd.name in ALL_FOLDERS:
+                                                managed_scan_bytes += nb
+                                            else:
+                                                raw_unmanaged.append((f"nt_qq/nt_data/{nd.name}", np, nb, nf, nd.is_dir(follow_symlinks=False)))
+                                else:
+                                    sb, sf = _dir_walk_sum(sp)
+                                    explorer_total_bytes += sb
+                                    explorer_total_files += sf
+                                    raw_unmanaged.append((f"nt_qq/{sub.name}", sp, sb, sf, sub.is_dir(follow_symlinks=False)))
+                    else:
+                        b, f = _dir_walk_sum(p)
+                        explorer_total_bytes += b
+                        explorer_total_files += f
+                        if include_legacy and name in LEGACY_FOLDER_MAP:
+                            managed_scan_bytes += b
+                        else:
+                            raw_unmanaged.append((name, p, b, f, True))
+        except OSError:
+            pass
+
+        items = []
+        small_bytes = 0
+        small_files = 0
+        raw_unmanaged.sort(key=lambda x: -x[2])
+        for rel_k, full_p, b, f_cnt, is_d in raw_unmanaged:
+            if b <= 0:
+                continue
+            if b < 2 * 1024 * 1024 and len(items) >= 12:
+                small_bytes += b
+                small_files += f_cnt
+                continue
+            label, desc, risk, risk_label = _classify_unmanaged_entry(rel_k, is_d, include_legacy)
+            items.append({
+                "path": rel_k,
+                "full_path": str(full_p),
+                "bytes": b,
+                "files": f_cnt,
+                "label": label,
+                "desc": desc,
+                "risk": risk,
+                "risk_label": risk_label,
+            })
+
+        if small_bytes > 0:
+            items.append({
+                "path": "(其他小文件与子目录)",
+                "full_path": str(account_root),
+                "bytes": small_bytes,
+                "files": small_files,
+                "label": "零散小文件 / 辅助配置",
+                "desc": "多个体积小于 2 MB 的小目录、配置与索引文件汇总",
+                "risk": "optional",
+                "risk_label": "🟢 无需专门处理",
+            })
+
+        unmanaged_bytes = sum(x["bytes"] for x in items)
+        ui_display_bytes = managed_physical if hardlink_saved > 0 else managed_logical
+        explorer_physical_approx = max(0, explorer_total_bytes - hardlink_saved)
+
+        reasons: list[str] = []
+        if unmanaged_bytes > 0:
+            reasons.append(
+                f"有 {unmanaged_bytes / (1024**3):.2f} GB 属于非聊天媒体目录（如核心数据库 nt_db、手动接收的 FileRecv、临时缓存 nt_temp、日志 log 等），工具为防误删默认不纳入媒体清理范围。"
+            )
+        if not include_legacy and any(x["risk"] == "toggle" for x in items):
+            leg_off_b = sum(x["bytes"] for x in items if x["risk"] == "toggle")
+            reasons.append(
+                f"其中 {leg_off_b / (1024**3):.2f} GB 是老 QQ 9.x 的 Image/Video/Audio，当前顶部「含老 QQ 9.x」开关已关闭，打开后即可纳入管理。"
+            )
+        if hardlink_saved > 0:
+            reasons.append(
+                f"你已执行过 NTFS 硬链接无损去重，共省下 {hardlink_saved / (1024**3):.2f} GB 物理空间。本页面顶部显示的是真实物理占盘大小，而 Windows 资源管理器「属性 → 大小」仍按逻辑副本累加（重复计算了这 {hardlink_saved / (1024**3):.2f} GB），请以磁盘可用空间变化或属性页「占用空间」为准。"
+            )
+        if not reasons:
+            reasons.append("当前账号目录中的绝大部分空间均已纳入本工具管理。")
+
+        result = {
+            "account_root": str(account_root),
+            "explorer_logical_bytes": explorer_total_bytes,
+            "explorer_physical_bytes": explorer_physical_approx,
+            "explorer_total_files": explorer_total_files,
+            "ui_display_bytes": ui_display_bytes,
+            "managed_logical_bytes": managed_logical,
+            "managed_physical_bytes": managed_physical,
+            "hardlink_saved_bytes": hardlink_saved,
+            "hardlink_merged_files": hardlink_merged,
+            "unmanaged_bytes": unmanaged_bytes,
+            "diff_vs_explorer_bytes": max(0, explorer_total_bytes - ui_display_bytes),
+            "include_legacy": include_legacy,
+            "reasons": reasons,
+            "items": items,
+        }
+        with self.lock:
+            self.storage_audit_cache = result
+        return dict(result)
+
+    def _load_user_config(self) -> dict:
+        cfg_p = _user_app_data_dir() / "config.json"
+        if cfg_p.is_file():
+            try:
+                data = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_user_config(self, cfg: dict):
+        cfg_p = _user_app_data_dir() / "config.json"
+        try:
+            cfg_p.parent.mkdir(parents=True, exist_ok=True)
+            cfg_p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def list_accounts(self) -> list[dict]:
+        """Discover all available QQNT accounts on this machine (siblings, standard dirs, and saved custom paths)."""
+        cfg = self._load_user_config()
+        saved_accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
+        extra_roots: list[Path] = []
+        try:
+            # Sibling accounts next to the current account (e.g. Tencent Files\*)
+            extra_roots.append(self.ntqq.parent.parent)
+        except Exception:
+            pass
+
+        found = _discover_ntqq_dirs(extra_roots=extra_roots)
+        seen = {str(p).lower(): p for p in found}
+        # Include current active account and any saved custom account paths
+        for raw_p in [str(self.ntqq), *saved_accounts.keys()]:
+            try:
+                p = Path(raw_p).resolve()
+                if (p / "nt_data").is_dir():
+                    seen.setdefault(str(p).lower(), p)
+            except OSError:
+                continue
+
+        cur_key = str(self.ntqq.resolve()).lower()
+        user_data = _user_app_data_dir()
+        rows = []
+        for k, nt_p in sorted(seen.items(), key=lambda kv: (kv[0] != cur_key, kv[1].parent.name)):
+            acct_name = nt_p.parent.name or nt_p.name
+            if k == cur_key:
+                wk = self.work
+            else:
+                saved_info = saved_accounts.get(str(nt_p)) or saved_accounts.get(k) or {}
+                if isinstance(saved_info, dict) and saved_info.get("work"):
+                    wk = Path(saved_info["work"])
+                elif cfg.get("ntqq") and str(Path(cfg["ntqq"]).resolve()).lower() == k and cfg.get("work"):
+                    wk = Path(cfg["work"])
+                else:
+                    wk = user_data / "work" / _account_work_key(nt_p)
+
+            has_snap = False
+            try:
+                snap_p = wk / "snapshot.json"
+                if snap_p.is_file():
+                    m = json.loads(snap_p.read_bytes())
+                    has_snap = str(Path(m.get("ntqq", "")).resolve()).lower() == k
+            except Exception:
+                has_snap = False
+
+            has_legacy = False
+            for ld in LEGACY_FOLDER_MAP:
+                if (nt_p.parent / ld).is_dir():
+                    has_legacy = True
+                    break
+
+            rows.append({
+                "account": acct_name,
+                "ntqq": str(nt_p),
+                "work": str(wk),
+                "is_active": k == cur_key,
+                "has_snapshot": has_snap,
+                "has_legacy": has_legacy,
+            })
+        return rows
+
+    def switch_account(self, ntqq_str: str) -> dict:
+        raw = str(ntqq_str or "").strip().strip('"').strip("'")
+        if not raw:
+            raise ValueError("请提供有效的 nt_qq 目录路径。")
+        cand = Path(raw)
+        # Allow user to paste either ...\Tencent Files\<QQ> OR ...\Tencent Files\<QQ>\nt_qq
+        if (cand / "nt_qq" / "nt_data").is_dir():
+            cand = cand / "nt_qq"
+        if not (cand / "nt_data").is_dir():
+            raise ValueError(f"目录无效（未找到 nt_data 子目录）：{cand}")
+        cand = cand.resolve()
+
+        with self.lock:
+            if self.analyze_job.get("running"):
+                raise ValueError("当前有数据库解密分析任务正在运行，请等待完成后再切换账号。")
+        with self._dedup_lock:
+            if self.dedup_job.get("phase") in ("scanning", "applying"):
+                raise ValueError("当前有无损去重任务正在运行，请等待完成后再切换账号。")
+
+        cfg = self._load_user_config()
+        saved_accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
+        # Remember current account's work directory before switching
+        saved_accounts[str(self.ntqq)] = {"work": str(self.work)}
+
+        cand_str = str(cand)
+        cand_lower = cand_str.lower()
+        target_work: Path | None = None
+        for sk, sval in saved_accounts.items():
+            if str(sk).lower() == cand_lower and isinstance(sval, dict) and sval.get("work"):
+                target_work = Path(sval["work"])
+                break
+        if target_work is None:
+            # Also check repo local.config.json if it matches the target account
+            for lc in (APP_DIR / "local.config.json", APP_DIR.parent / "local.config.json"):
+                if lc.is_file():
+                    try:
+                        ldata = json.loads(lc.read_text(encoding="utf-8-sig"))
+                        if ldata.get("ntqq") and str(Path(ldata["ntqq"]).resolve()).lower() == cand_lower and ldata.get("work"):
+                            target_work = Path(ldata["work"])
+                            break
+                    except Exception:
+                        pass
+        if target_work is None:
+            target_work = _user_app_data_dir() / "work" / _account_work_key(cand)
+
+        target_work = target_work.resolve()
+        saved_accounts[cand_str] = {"work": str(target_work)}
+        cfg["ntqq"] = cand_str
+        cfg["work"] = str(target_work)
+        cfg["accounts"] = saved_accounts
+        self._save_user_config(cfg)
+
+        with self.lock:
+            self.ntqq = cand
+            self.legacy_root = cand.parent.resolve()
+            self.work = target_work
+            self.legacy_detected = self._detect_legacy_dirs()
+        with self._dedup_lock:
+            self.dedup_plan = None
+            self.dedup_job.update({
+                "phase": "idle",
+                "percent": 0.0,
+                "stage_label": "",
+                "detail": "",
+                "error": None,
+                "summary": None,
+                "sample_groups": [],
+                "plan_digest": "",
+                "result": None,
+            })
+        self.invalidate()
+        return {
+            "ok": True,
+            "account": cand.parent.name or cand.name,
+            "ntqq": str(cand),
+            "work": str(target_work),
+        }
+
 
 class _ThumbCache:
     """Bounded thread-safe LRU cache for thumbnails and decoded audio."""
@@ -3083,8 +3465,111 @@ def _safe_is_reparse(path: Path) -> bool:
         return True
 
 
+def _classify_unmanaged_entry(rel_key: str, is_dir: bool, include_legacy: bool) -> tuple[str, str, str, str]:
+    """Return (label, description, risk_code, risk_label) for unmanaged QQ account items."""
+    k = rel_key.replace("\\", "/").lower()
+    name = k.rsplit("/", 1)[-1]
+
+    if k == "nt_qq/nt_db":
+        return (
+            "QQNT 核心数据库",
+            "现役 QQNT 的聊天文字、群成员、好友关系与索引库，删除会导致聊天记录丢失",
+            "forbidden",
+            "❌ 绝对不可删",
+        )
+    if k == "filerecv":
+        return (
+            "手动接收的文件 (FileRecv)",
+            "你在 QQ 里接收并保存的文档、压缩包、安装包等个人文件，工具刻意不碰",
+            "manual",
+            "🟡 按需手动整理",
+        )
+    if k == "nt_qq/nt_temp":
+        return (
+            "QQNT 临时缓存 (nt_temp)",
+            "下载中转、预览碎片等临时文件，退出 QQ 后可直接清理",
+            "safe",
+            "✅ 退出 QQ 后可安全清理",
+        )
+    if k == "nt_qq/nt_data/log":
+        return (
+            "QQNT 运行日志 (log)",
+            "客户端运行与崩溃调试日志，删除不影响任何数据与功能",
+            "safe",
+            "✅ 退出 QQ 后可安全清理",
+        )
+    if k in ("nt_qq/nt_data/avatar", "nt_qq/nt_data/avatars"):
+        return (
+            "群与好友头像缓存",
+            "本地头像缩略图缓存，删除后打开 QQ 会自动重新拉取",
+            "optional",
+            "🟢 自动重建缓存",
+        )
+    if k in ("nt_qq/nt_data/qzone", "qqguild", "nt_qq/nt_data/guild"):
+        return (
+            "空间 / 频道本地缓存",
+            "QQ 空间或频道浏览产生的本地缓存文件",
+            "optional",
+            "🟢 可选缓存",
+        )
+    if not include_legacy and rel_key in LEGACY_FOLDER_MAP:
+        return (
+            f"老 QQ 9.x 媒体 ({rel_key})",
+            "旧版 QQ 9.x 历史图片/视频/语音；打开顶部「含老 QQ 9.x」开关即可纳入本工具管理",
+            "toggle",
+            "🟣 开启顶部开关可纳管",
+        )
+    if name in ("msg3.0.db", "msg3.0index.db", "msg2.0.db") or name.startswith("msg3.0"):
+        return (
+            "老 QQ 9.x 聊天文字数据库",
+            "升级 QQNT 前的旧版聊天数据库（历史消息通常已迁移至 QQNT），确认不再使用旧版 QQ 后可备份移除",
+            "manual",
+            "🟡 旧版历史库（慎删）",
+        )
+    if name in ("facestore.db", "customface.db", "customface.dbc", "misc.db", "mischead.db", "info.db", "thumbnails.db", "registry.db"):
+        return (
+            "老 QQ 9.x 辅助数据库",
+            "旧版 QQ 9.x 的表情索引、头像映射或本地配置数据库",
+            "manual",
+            "🟡 旧版辅助数据",
+        )
+    if name in ("customface", "customfacerecv"):
+        return (
+            "老 QQ 9.x 自定义表情目录",
+            "旧版 QQ 9.x 收藏与接收的自定义表情缓存",
+            "manual",
+            "🟡 旧版遗留表情",
+        )
+    if name.endswith((".db", ".db-wal", ".db-shm", ".dbc")):
+        return (
+            "QQ 本地数据库文件",
+            "客户端状态、索引或配置数据库，建议不要随意手动删除",
+            "manual",
+            "🟡 数据库文件（慎删）",
+        )
+    if any(tok in k for tok in ("temp", "tmp", "log", "crash", "dump")):
+        return (
+            "临时文件 / 日志缓存",
+            "客户端运行产生的临时数据或日志目录",
+            "safe",
+            "✅ 可安全清理",
+        )
+    if "cache" in k or "webcache" in k:
+        return (
+            "内置网页 / 组件缓存",
+            "QQ 内嵌浏览器或小程序缓存，清理后会自动重新生成",
+            "optional",
+            "🟢 可选缓存",
+        )
+    return (
+        "其他 QQ 数据目录" if is_dir else "其他 QQ 数据文件",
+        "非标准聊天媒体缓存文件或扩展组件数据，建议确认后再手动处理",
+        "optional",
+        "🟢 建议手动核对",
+    )
+
+
 def make_handler(state: MediaState, csrf_token: str):
-    nt_data_root = (state.ntqq / "nt_data").resolve()
     thumb_cache = _ThumbCache(max_items=900, max_bytes=48 * 1024 * 1024)
     audio_cache = _ThumbCache(max_items=60, max_bytes=64 * 1024 * 1024, max_item_bytes=32 * 1024 * 1024)
 
@@ -3179,6 +3664,23 @@ def make_handler(state: MediaState, csrf_token: str):
                 self._send_json(200, out)
                 return
 
+            if path == "/api/accounts":
+                self._send_json(200, {
+                    "accounts": state.list_accounts(),
+                    "active_ntqq": str(state.ntqq),
+                    "active_account": state.ntqq.parent.name or state.ntqq.name,
+                })
+                return
+
+            if path == "/api/storage-audit":
+                try:
+                    force = qs.get("refresh", ["0"])[0] == "1"
+                    res = state.get_storage_audit(force=force)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/status":
                 snap = state.get_snapshot_info()
                 with state.lock:
@@ -3250,9 +3752,11 @@ def make_handler(state: MediaState, csrf_token: str):
                 sort_by = qs.get("sort", ["size"])[0]
                 offset = max(0, int(qs.get("offset", ["0"])[0]))
                 limit = min(200, max(1, int(qs.get("limit", ["60"])[0])))
+                collapse_dups = qs.get("collapse", ["0"])[0] == "1"
                 res = state.get_media(
                     kind, chat_id, folder_filter, month_filter, variant_filter, sort_by, offset, limit,
                     month_chats=month_chats, chats=chats_param, chat_months=chat_months_param,
+                    collapse_dups=collapse_dups,
                 )
                 self._send_json(200, res)
                 return
@@ -3298,6 +3802,23 @@ def make_handler(state: MediaState, csrf_token: str):
                 plan_digest = str(body.get("plan_digest", ""))
                 res = state.start_dedup_apply(plan_digest)
                 self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/switch-account":
+                try:
+                    ntqq_raw = str(body.get("ntqq", ""))
+                    res = state.switch_account(ntqq_raw)
+                    if body.get("async", True):
+                        state.start_warmup_async()
+                        res["index_progress"] = state.get_progress()
+                        self._send_json(200, res)
+                        return
+                    ov = state.get_overview()
+                    ov["qq_running"] = check_qq_running()
+                    res["overview"] = ov
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
                 return
 
             if path == "/api/toggle-legacy":
@@ -3579,13 +4100,15 @@ def make_handler(state: MediaState, csrf_token: str):
     return Handler
 
 
-def _discover_ntqq_dirs() -> list[Path]:
+def _discover_ntqq_dirs(extra_roots: list[Path] | None = None) -> list[Path]:
     found: list[Path] = []
     seen: set[str] = set()
     roots: list[Path] = []
+    if extra_roots:
+        roots.extend(extra_roots)
     home = Path.home()
     roots.append(home / "Documents" / "Tencent Files")
-    for drive in ("C", "D", "E", "F"):
+    for drive in ("C", "D", "E", "F", "G"):
         roots.append(Path(f"{drive}:\\Tencent Files"))
         roots.append(Path(f"{drive}:\\QQ\\Tencent Files"))
     for r in roots:

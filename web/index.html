@@ -30,11 +30,50 @@
         </div>
         <div class="brand-text">
           <span class="brand-title">QQNT Media Studio</span>
+          <div class="account-picker-wrap">
+            <button class="account-btn" id="accountSwitcherBtn" type="button" title="点击检测并切换本机其他 QQ 账号目录">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>
+              </svg>
+              <span id="activeAccountLabel">检测账号...</span>
+              <span class="account-count-badge hidden" id="accountCountBadge"></span>
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="m6 9 6 6 6-6"/></svg>
+            </button>
+            <div class="account-popover hidden" id="accountPopover">
+              <div class="account-pop-head">
+                <strong>切换本机 QQ 账号</strong>
+                <button class="btn-text" id="rescanAccountsBtn" type="button">重新扫描</button>
+              </div>
+              <div class="account-pop-list" id="accountList"></div>
+              <div class="account-pop-custom">
+                <input type="text" id="customAccountInput" placeholder="手动粘贴其他 nt_qq 或账号目录路径..." autocomplete="off" />
+                <button class="btn btn-primary btn-mini" id="customAccountGoBtn" type="button">切换</button>
+              </div>
+            </div>
+          </div>
           <span class="brand-path" id="ntqqPathLabel">加载路径中...</span>
         </div>
       </div>
 
       <div class="topbar-actions">
+        <div class="guide-trigger-wrap">
+          <button class="btn btn-subtle" id="openGuideBtn" type="button" title="查看快速上手教程与核心功能说明">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/>
+            </svg>
+            <span>使用教程</span>
+          </button>
+          <div class="first-visit-tip hidden" id="firstVisitTip" role="status">
+            <div class="fvt-arrow" aria-hidden="true"></div>
+            <div class="fvt-title">👋 首次使用？点这里看 1 分钟指南</div>
+            <div class="fvt-desc">快速了解「蓝看红删」、单张保留、无损去重与老 QQ 管理，可随时打开。</div>
+            <div class="fvt-actions">
+              <button class="btn btn-ghost btn-mini" id="fvtDismissBtn" type="button">知道了</button>
+              <button class="btn btn-primary btn-mini" id="fvtOpenGuideBtn" type="button">查看教程</button>
+            </div>
+          </div>
+        </div>
+
         <div class="status-pill" id="qqStatusPill" title="实时检测 QQ.exe 进程状态">
           <span class="dot"></span>
           <span id="qqStatusText">检测 QQ 状态...</span>
@@ -101,6 +140,10 @@
               <span class="metric-big" id="totalBytesLabel">--</span>
               <span class="metric-sub" id="totalFilesLabel">正在索引...</span>
               <span class="hardlink-saved-pill hidden" id="hardlinkSavedPill" title="多个路径已通过 NTFS 硬链接共享同一份物理数据块，实际硬盘占用已减少"></span>
+              <button class="audit-link-btn" id="openAuditBtn" type="button" title="对比整个 QQ 账号文件夹在资源管理器里的总大小，查看未纳管目录与硬链接统计差异">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>
+                <span>为何与文件夹大小不同？</span>
+              </button>
             </div>
           </div>
           <div class="kpi-cluster">
@@ -239,6 +282,10 @@
               <button class="pill" data-variant="shared">被共用</button>
             </div>
             <div class="toolbar-right">
+              <label class="collapse-dups-pill" id="collapseDupsPill" title="开启后，当前视图中已硬链接或完全相同的多份表情/图片副本只显示 1 张卡片">
+                <input type="checkbox" id="collapseDupsCb" />
+                <span id="collapseDupsLabel">合并重复显示</span>
+              </label>
               <div class="month-picker-wrap" id="monthPickerWrap">
                 <button class="btn btn-subtle month-picker-btn" id="monthPickerBtn" type="button">
                   <span id="monthPickerLabel">全部月份</span>
@@ -579,6 +626,104 @@
         <div class="foot-btns">
           <button class="btn btn-ghost" data-close-modal="dedupModal" type="button">关闭</button>
           <button class="btn btn-primary" id="applyDedupBtn" type="button" disabled>确认执行无损硬链接合并</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 5: Storage Difference Audit (Web UI vs Windows Explorer) -->
+  <div class="modal-backdrop hidden" id="auditModal">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>空间统计差异说明（页面 vs 资源管理器）</h3>
+        <div style="display:flex;align-items:center;gap:8px">
+          <button class="btn btn-subtle btn-mini" id="refreshAuditBtn" type="button">重新统计</button>
+          <button class="btn btn-icon" data-close-modal="auditModal" aria-label="关闭">&times;</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div id="auditLoadingHint" class="empty-hint">正在扫描整个 QQ 账号目录，核算各项空间来源...</div>
+        <div id="auditContent" class="hidden">
+          <div class="plan-stats dedup-stats-grid" id="auditStats"></div>
+          <div class="audit-reasons" id="auditReasons"></div>
+          <div class="plan-preview-head">
+            <span>未纳入媒体清理的目录与文件明细（按体积从大到小）</span>
+            <code id="auditRootPath"></code>
+          </div>
+          <div class="plan-table-wrap">
+            <table class="plan-table">
+              <thead>
+                <tr>
+                  <th>目录 / 文件</th>
+                  <th>用途说明</th>
+                  <th>建议</th>
+                  <th class="num">体积</th>
+                </tr>
+              </thead>
+              <tbody id="auditTableBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="foot-note">本报告为纯只读核算，绝不会改动任何数据库或未纳管目录；点击任意路径可复制完整位置。</span>
+        <div class="foot-btns">
+          <button class="btn btn-primary" data-close-modal="auditModal" type="button">知道了</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 6: Quick Start Tutorial / Help Guide -->
+  <div class="modal-backdrop hidden" id="guideModal">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>QQNT Media Studio · 1 分钟上手教程</h3>
+        <button class="btn btn-icon" data-close-modal="guideModal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="guide-grid">
+          <div class="guide-card">
+            <div class="guide-step-num">1</div>
+            <div class="guide-card-body">
+              <h4>免解密直接用，或解锁「按群 / 好友」</h4>
+              <p>不输入任何密钥就能立即使用<strong>「按月浏览」</strong>、<strong>「旧版未对齐」</strong>与<strong>「无损去重」</strong>；如需按每个群聊/好友精确统计并定向清理，只需先退出 QQ，点击右上角<strong>「解锁按群/好友分析」</strong>输入 16 位密钥即可只读解密（绝不改动原库）。</p>
+            </div>
+          </div>
+          <div class="guide-card">
+            <div class="guide-step-num">2</div>
+            <div class="guide-card-body">
+              <h4>记住「蓝看 · 红删」双色规则</h4>
+              <p>左侧列表中，<strong>🔵 蓝框仅用于多选联合查看</strong>（不会删除任何东西）；<strong>🔴 红框才是标记加入清理计划</strong>。点击条目前的 <code>▸</code> 可展开二级月份/会话；还可用<strong>「批量选择」</strong>按从前往后或从后往前自定义数量一键勾选。</p>
+            </div>
+          </div>
+          <div class="guide-card">
+            <div class="guide-step-num">3</div>
+            <div class="guide-card-body">
+              <h4>单张微调保留 &amp; 合并重复预览</h4>
+              <p>加入整群/整月清理后，可在右侧每张卡片左上角<strong>取消勾选单张重要图片予以保留</strong>（支持 <code>Shift</code> 连选、灯箱按 <code>Space</code> 勾选）。如表情包重复较多，可打开工具栏<strong>「合并重复显示」</strong>开关，每组相同文件只显示 1 张。</p>
+            </div>
+          </div>
+          <div class="guide-card">
+            <div class="guide-step-num">4</div>
+            <div class="guide-card-body">
+              <h4>推荐先「无损去重」，再「Dry-Run 清理」</h4>
+              <p>先点右上角<strong>「无损去重」</strong>：经全文件 SHA-256 校验后通过 NTFS 硬链接合并相同表情/图片，<strong>不删任何聊天记录即可直接省下数 GB</strong>；再对不需要的群/月份点底部<strong>「生成清理预览 (Dry-Run)」</strong>核对抽样清单后确认删除。</p>
+            </div>
+          </div>
+          <div class="guide-card">
+            <div class="guide-step-num">5</div>
+            <div class="guide-card-body">
+              <h4>多账号切换、老 QQ 9.x 与空间差异核对</h4>
+              <p>左上角账号按钮可一键扫描并切换本机多个 QQ 账号；顶部<strong>「含老 QQ 9.x」</strong>开关可纳入历史 <code>Image/Video/Audio</code>（未命中项独立在「旧版未对齐」页，不混入新 QQ 孤儿）；若页面与资源管理器大小不一致，点<strong>「为何与文件夹大小不同？」</strong>即可查看精确对照表。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="foot-note">所有操作均仅在本机 127.0.0.1 运行，绝不修改聊天文字数据库，删除与去重均写入 CSV 审计日志。</span>
+        <div class="foot-btns">
+          <button class="btn btn-primary" data-close-modal="guideModal" type="button">开始使用</button>
         </div>
       </div>
     </div>

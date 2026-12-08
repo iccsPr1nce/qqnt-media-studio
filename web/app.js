@@ -9,6 +9,7 @@
     gifMode: "auto",                // "auto" | "hover" | "static"
     gifMaxAutoMB: 10,               // 0 = disabled, -1 = unlimited, >0 = MB threshold
     audioAutoplay: true,
+    collapseDuplicates: false,      // Fold identical / hardlinked duplicate copies into 1 card
   };
 
   function loadSettings() {
@@ -1959,24 +1960,32 @@
 
   function setItemSelected(item, wantSelected, silent = false) {
     if (!item) return;
+    const rels = (Array.isArray(item.collapsed_rels) && item.collapsed_rels.length > 1)
+      ? item.collapsed_rels
+      : [item.rel];
     const covered = isItemCoveredByBulkPlan(item, true);
-    if (wantSelected) {
-      if (covered) {
-        state.excludedFiles.delete(item.rel);
-        state.pickedFiles.delete(item.rel);
+    const v = state.activeView;
+    const originViewKind = v?.kind || "";
+    const originChatKey = (v && (v.kind === "group" || v.kind === "friend")) ? `${v.kind}:${v.id}` : "";
+
+    for (const rel of rels) {
+      const targetItem = rel === item.rel ? item : { ...item, rel };
+      if (wantSelected) {
+        if (covered) {
+          state.excludedFiles.delete(rel);
+          state.pickedFiles.delete(rel);
+        } else {
+          state.pickedFiles.set(rel, targetItem);
+        }
       } else {
-        state.pickedFiles.set(item.rel, item);
-      }
-    } else {
-      state.pickedFiles.delete(item.rel);
-      if (covered) {
-        const v = state.activeView;
-        const snapshot = {
-          ...item,
-          _originViewKind: v?.kind || "",
-          _originChatKey: (v && (v.kind === "group" || v.kind === "friend")) ? `${v.kind}:${v.id}` : "",
-        };
-        state.excludedFiles.set(item.rel, snapshot);
+        state.pickedFiles.delete(rel);
+        if (covered) {
+          state.excludedFiles.set(rel, {
+            ...targetItem,
+            _originViewKind: originViewKind,
+            _originChatKey: originChatKey,
+          });
+        }
       }
     }
     if (!silent) {
@@ -2587,6 +2596,9 @@
     const sharedBadge = item.shared_count > 1
       ? `<span class="badge-tr" title="同时被 ${item.shared_count} 个会话引用，按会话清理时自动保护">🔒 ×${item.shared_count}</span>`
       : "";
+    const dupFoldBadge = (item.collapsed_count || 1) > 1
+      ? `<span class="badge-dup-fold${item.collapsed_hardlinked ? " is-hardlink" : ""}" title="${item.collapsed_hardlinked ? `已 NTFS 硬链接合并：当前视图中 ${item.collapsed_count} 份路径共享同一物理文件，已折叠为 1 张` : `当前视图中有 ${item.collapsed_count} 份完全相同的副本，已折叠为 1 张（勾选或取消将同步作用于这 ${item.collapsed_count} 份）`}">${item.collapsed_hardlinked ? "🔗 " : ""}×${item.collapsed_count}</span>`
+      : "";
 
     const rawExt = (item.real_ext || item.ext || "").replace(/^\./, "").toUpperCase();
     const origExt = (item.ext || "").replace(/^\./, "").toUpperCase();
@@ -2638,6 +2650,7 @@
         ${thumbHtml}
         <span class="badge-tl ${bCls}${isQQ9 ? " is-qq9" : ""}">${badgeHtml}</span>
         ${sharedBadge}
+        ${dupFoldBadge}
       </div>
       <div class="media-foot">
         <span class="media-size">${fmtBytes(item.bytes)}</span>
@@ -2830,6 +2843,7 @@
       sort: state.gallery.sort,
       offset: String(state.gallery.offset),
       limit: String(state.gallery.limit),
+      collapse: state.settings.collapseDuplicates ? "1" : "0",
     });
 
     const controller = new AbortController();
@@ -2850,6 +2864,13 @@
       if (!append) {
         state.gallery.items = data.items || [];
         updateGalleryFolderBadges(data.folder_counts);
+        const dupLbl = document.getElementById("collapseDupsLabel");
+        if (dupLbl) {
+          const hidden = Number(data.collapsed_hidden || 0);
+          dupLbl.textContent = (state.settings.collapseDuplicates && hidden > 0)
+            ? `合并重复 (-${hidden})`
+            : "合并重复显示";
+        }
         if (v.kind !== "disk" && v.kind !== "multi_months" && v.kind !== "multi_chats") {
           state.gallery.monthStats = data.month_stats || [];
           renderMonthPicker();
@@ -2877,10 +2898,13 @@
       setupVideoObserver();
 
       const loaded = state.gallery.items.length;
+      const hiddenNote = (state.settings.collapseDuplicates && Number(data.collapsed_hidden || 0) > 0)
+        ? ` · 已折叠 ${Number(data.collapsed_hidden).toLocaleString()} 份重复副本`
+        : "";
       if (loaded < state.gallery.total) {
         footer.innerHTML = `
           <div class="gallery-sentinel" id="gallerySentinel">
-            <span class="sentinel-text">向下滑动自动加载更多（已显示 ${loaded} / ${state.gallery.total.toLocaleString()} 项 · 共 ${fmtBytes(state.gallery.totalBytes)}）</span>
+            <span class="sentinel-text">向下滑动自动加载更多（已显示 ${loaded} / ${state.gallery.total.toLocaleString()} 项 · 共 ${fmtBytes(state.gallery.totalBytes)}${hiddenNote}）</span>
             <button class="btn btn-mini" id="loadMoreBtn" type="button">立即加载</button>
           </div>`;
         document.getElementById("loadMoreBtn").onclick = () => {
@@ -2891,7 +2915,7 @@
         setupGalleryObserver();
       } else {
         disconnectGalleryObserver();
-        footer.innerHTML = `<span class="empty-hint" style="padding:8px">已显示全部 ${state.gallery.total.toLocaleString()} 项（合计 ${fmtBytes(state.gallery.totalBytes)}）</span>`;
+        footer.innerHTML = `<span class="empty-hint" style="padding:8px">已显示全部 ${state.gallery.total.toLocaleString()} 项（合计 ${fmtBytes(state.gallery.totalBytes)}${hiddenNote}）</span>`;
       }
     } catch (err) {
       if (err?.name === "AbortError") return;
@@ -2980,8 +3004,9 @@
 
     const dispRel = item.rel.startsWith("__legacy__/") ? `[老QQ] ${item.rel.slice("__legacy__/".length)}` : item.rel;
     const shareTxt = item.shared_count > 1 ? ` · 🔒 被 ${item.shared_count} 个会话共用` : "";
+    const foldTxt = (item.collapsed_count || 1) > 1 ? ` · ${item.collapsed_hardlinked ? "🔗 硬链接合并" : "已折叠"} ${item.collapsed_count} 份副本` : "";
     const extBadge = (item.real_ext || item.ext) ? ` · ${(item.real_ext || item.ext).replace(/^\./, "").toUpperCase()}` : "";
-    meta.textContent = `${dispRel} · ${fmtBytes(item.bytes)}${extBadge} · ${fmtDate(item.mtime)}${shareTxt}`;
+    meta.textContent = `${dispRel} · ${fmtBytes(item.bytes)}${extBadge} · ${fmtDate(item.mtime)}${shareTxt}${foldTxt}`;
 
     if (state.overview?.chat_ready) {
       const srcs = item.sources || [];
@@ -3302,6 +3327,7 @@
     const workEl = document.getElementById("workPathLabel");
     if (workEl && st.work) workEl.textContent = st.work;
     updateQqStatus(Boolean(st.qq_running));
+    loadAccounts().catch(() => {});
 
     if (!st.index_progress || st.index_progress.phase !== "ready") {
       if (st.index_progress) renderIndexProgress(st.index_progress);
@@ -3610,6 +3636,7 @@
     document.getElementById("monthPickerPopover").classList.add("hidden");
     document.getElementById("planCartPopover").classList.add("hidden");
     document.getElementById("batchSelectPopover")?.classList.add("hidden");
+    document.getElementById("accountPopover")?.classList.add("hidden");
   });
   document.getElementById("monthSelectAllBtn").addEventListener("click", () => {
     state.gallery.selectedMonths = null;
@@ -3841,6 +3868,219 @@
     }
   });
 
+  /* ==================== Multi-Account Switcher, Storage Audit, Collapse Toggle & First-Visit Guide ==================== */
+  async function loadAccounts() {
+    try {
+      const data = await apiGet("/api/accounts");
+      const list = data.accounts || [];
+      const activeEl = document.getElementById("activeAccountLabel");
+      const badgeEl = document.getElementById("accountCountBadge");
+      if (activeEl) activeEl.textContent = data.active_account || "当前账号";
+      if (badgeEl) {
+        badgeEl.classList.toggle("hidden", list.length <= 1);
+        if (list.length > 1) badgeEl.textContent = `${list.length} 账号`;
+      }
+      renderAccountList(list);
+      return list;
+    } catch {
+      return [];
+    }
+  }
+
+  function renderAccountList(accounts) {
+    const listEl = document.getElementById("accountList");
+    if (!listEl) return;
+    if (!accounts.length) {
+      listEl.innerHTML = `<div class="empty-hint" style="padding:12px">未扫描到其他 QQNT 账号目录，可在下方手动粘贴路径</div>`;
+      return;
+    }
+    listEl.innerHTML = accounts.map((a) => `
+      <button class="account-item ${a.is_active ? "is-active" : ""}" data-ntqq="${escapeHtml(a.ntqq)}" type="button">
+        <div class="account-item-main">
+          <div class="account-item-id">
+            <span>${escapeHtml(a.account)}</span>
+            ${a.is_active ? `<span class="account-pill is-ok">当前</span>` : ""}
+            <span class="account-pill ${a.has_snapshot ? "is-ok" : "is-muted"}">${a.has_snapshot ? "已解锁" : "未解锁"}</span>
+            ${a.has_legacy ? `<span class="account-pill is-leg">含老QQ</span>` : ""}
+          </div>
+          <div class="account-item-path" title="${escapeHtml(a.ntqq)}">${escapeHtml(a.ntqq)}</div>
+        </div>
+      </button>`).join("");
+
+    listEl.querySelectorAll(".account-item").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.classList.contains("is-active")) {
+          document.getElementById("accountPopover")?.classList.add("hidden");
+          return;
+        }
+        doSwitchAccount(btn.dataset.ntqq);
+      });
+    });
+  }
+
+  async function doSwitchAccount(ntqqPath) {
+    if (!ntqqPath) return;
+    document.getElementById("accountPopover")?.classList.add("hidden");
+    showToast("正在切换 QQ 账号并重建索引...");
+    try {
+      const res = await apiPost("/api/switch-account", { ntqq: ntqqPath, async: true });
+      state.planItems.clear();
+      state.pickedFiles.clear();
+      state.excludedFiles.clear();
+      state.selectedChats.clear();
+      state.viewedChats.clear();
+      state.viewedChatMonths.clear();
+      state.chatMonthsCache.clear();
+      state.selectedMonths.clear();
+      state.selectedMonthChats.clear();
+      state.monthChatsCache.clear();
+      state.expandedChats.clear();
+      state.expandedMonths.clear();
+      state.activeView = null;
+      updateSelectionDock();
+      if (res.index_progress) renderIndexProgress(res.index_progress);
+      await waitForIndexReady();
+      await initData();
+      showToast(`已切换到账号 ${res.account}`);
+    } catch (err) {
+      hideIndexProgress();
+      showToast(`切换账号失败：${err.message}`);
+    }
+  }
+
+  document.getElementById("accountSwitcherBtn")?.addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const pop = document.getElementById("accountPopover");
+    const willOpen = pop.classList.contains("hidden");
+    document.getElementById("monthPickerPopover")?.classList.add("hidden");
+    document.getElementById("planCartPopover")?.classList.add("hidden");
+    document.getElementById("batchSelectPopover")?.classList.add("hidden");
+    pop.classList.toggle("hidden", !willOpen);
+    if (willOpen) await loadAccounts();
+  });
+  document.getElementById("accountPopover")?.addEventListener("click", (e) => e.stopPropagation());
+  document.getElementById("rescanAccountsBtn")?.addEventListener("click", async () => {
+    const list = await loadAccounts();
+    showToast(`扫描完成，共发现 ${list.length} 个 QQNT 账号`);
+  });
+  document.getElementById("customAccountGoBtn")?.addEventListener("click", () => {
+    const inp = document.getElementById("customAccountInput");
+    const val = (inp?.value || "").trim();
+    if (!val) {
+      showToast("请先粘贴其他账号的 nt_qq 或账号文件夹路径");
+      return;
+    }
+    doSwitchAccount(val);
+    if (inp) inp.value = "";
+  });
+
+  // Storage Difference Audit Modal
+  async function loadStorageAudit(force = false) {
+    const loadingEl = document.getElementById("auditLoadingHint");
+    const contentEl = document.getElementById("auditContent");
+    const refreshBtn = document.getElementById("refreshAuditBtn");
+    loadingEl.classList.remove("hidden");
+    contentEl.classList.add("hidden");
+    if (refreshBtn) refreshBtn.disabled = true;
+    try {
+      const d = await apiGet(`/api/storage-audit${force ? "?refresh=1" : ""}`);
+      document.getElementById("auditRootPath").textContent = d.account_root || "";
+      document.getElementById("auditStats").innerHTML = `
+        <div class="stat-tile"><span>资源管理器总计（逻辑）</span><strong>${fmtBytes(d.explorer_logical_bytes)}</strong></div>
+        <div class="stat-tile"><span>页面当前显示（已纳管）</span><strong style="color:var(--accent)">${fmtBytes(d.ui_display_bytes)}</strong></div>
+        <div class="stat-tile"><span>未纳管其余目录合计</span><strong style="color:var(--warn)">${fmtBytes(d.unmanaged_bytes)}</strong></div>
+        <div class="stat-tile"><span>硬链接已省物理空间</span><strong style="color:var(--success)">${fmtBytes(d.hardlink_saved_bytes)}</strong></div>`;
+
+      const reasonsHtml = (d.reasons || []).map((r) => `<li>${escapeHtml(r)}</li>`).join("");
+      document.getElementById("auditReasons").innerHTML = `<strong>差异来源说明：</strong><ul>${reasonsHtml}</ul>`;
+
+      const tbody = document.getElementById("auditTableBody");
+      const items = d.items || [];
+      if (!items.length) {
+        tbody.innerHTML = `<tr><td colspan="4" class="empty-hint">账号目录下没有显著的未纳管文件。</td></tr>`;
+      } else {
+        tbody.innerHTML = items.map((it) => `
+          <tr>
+            <td>
+              <button class="audit-path-btn" data-copy-path="${escapeHtml(it.full_path)}" title="点击复制完整路径：${escapeHtml(it.full_path)}" type="button">${escapeHtml(it.path)}</button>
+              <div style="font-size:10.5px;color:var(--text-3)">${(it.files || 0).toLocaleString()} 个文件</div>
+            </td>
+            <td>
+              <div style="font-weight:550;font-size:12px">${escapeHtml(it.label)}</div>
+              <div style="font-size:11px;color:var(--text-3)">${escapeHtml(it.desc)}</div>
+            </td>
+            <td><span class="risk-pill ${escapeHtml(it.risk)}">${escapeHtml(it.risk_label)}</span></td>
+            <td class="num" style="font-weight:600">${fmtBytes(it.bytes)}</td>
+          </tr>`).join("");
+        tbody.querySelectorAll(".audit-path-btn").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const p = btn.dataset.copyPath;
+            if (p) {
+              navigator.clipboard?.writeText(p);
+              showToast(`已复制路径：${p}`);
+            }
+          });
+        });
+      }
+      loadingEl.classList.add("hidden");
+      contentEl.classList.remove("hidden");
+    } catch (err) {
+      loadingEl.textContent = `统计失败：${err.message}`;
+    } finally {
+      if (refreshBtn) refreshBtn.disabled = false;
+    }
+  }
+
+  document.getElementById("openAuditBtn")?.addEventListener("click", () => {
+    openModal("auditModal");
+    loadStorageAudit(false);
+  });
+  document.getElementById("refreshAuditBtn")?.addEventListener("click", () => loadStorageAudit(true));
+
+  // Collapse Duplicates Preview Toggle
+  const collapseDupsCb = document.getElementById("collapseDupsCb");
+  const collapseDupsPill = document.getElementById("collapseDupsPill");
+  function syncCollapseDupsUI() {
+    const on = Boolean(state.settings.collapseDuplicates);
+    if (collapseDupsCb) collapseDupsCb.checked = on;
+    if (collapseDupsPill) collapseDupsPill.classList.toggle("is-on", on);
+    if (!on) {
+      const lbl = document.getElementById("collapseDupsLabel");
+      if (lbl) lbl.textContent = "合并重复显示";
+    }
+  }
+  syncCollapseDupsUI();
+  collapseDupsCb?.addEventListener("change", () => {
+    state.settings.collapseDuplicates = Boolean(collapseDupsCb.checked);
+    persistSettings();
+    syncCollapseDupsUI();
+    if (state.activeView) loadGallery(false);
+    showToast(state.settings.collapseDuplicates ? "已开启合并重复显示（相同/硬链接副本仅显示 1 张）" : "已展开显示全部重复副本");
+  });
+
+  // First-Visit Non-Intrusive Tutorial Tip & Guide Modal
+  const TOUR_KEY = "qqnt-studio-tour-seen";
+  function dismissFirstVisitTip() {
+    document.getElementById("firstVisitTip")?.classList.add("hidden");
+    try { localStorage.setItem(TOUR_KEY, "1"); } catch {}
+  }
+  document.getElementById("openGuideBtn")?.addEventListener("click", () => {
+    dismissFirstVisitTip();
+    openModal("guideModal");
+  });
+  document.getElementById("fvtOpenGuideBtn")?.addEventListener("click", () => {
+    dismissFirstVisitTip();
+    openModal("guideModal");
+  });
+  document.getElementById("fvtDismissBtn")?.addEventListener("click", dismissFirstVisitTip);
+  try {
+    if (!localStorage.getItem(TOUR_KEY)) {
+      setTimeout(() => {
+        document.getElementById("firstVisitTip")?.classList.remove("hidden");
+      }, 650);
+    }
+  } catch {}
+
   document.getElementById("openAnalyzeBtn").addEventListener("click", () => openModal("analyzeModal"));
   document.getElementById("startAnalyzeBtn").addEventListener("click", runAnalyze);
   document.getElementById("generatePlanBtn").addEventListener("click", openPlanPreview);
@@ -3920,10 +4160,14 @@
     } else if (e.key === "Escape") {
       document.getElementById("monthPickerPopover").classList.add("hidden");
       document.getElementById("batchSelectPopover")?.classList.add("hidden");
+      document.getElementById("accountPopover")?.classList.add("hidden");
+      document.getElementById("firstVisitTip")?.classList.add("hidden");
       closeModal("analyzeModal");
       closeModal("planModal");
       closeModal("settingsModal");
       closeModal("dedupModal");
+      closeModal("auditModal");
+      closeModal("guideModal");
     }
   });
 
