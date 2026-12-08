@@ -77,6 +77,13 @@ from plan_by_chat import (
 from qq_db import friend_names, group_names
 
 
+def _utf8_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8:replace"
+    return env
+
+
 def _plan_cmd_prefix() -> list[str]:
     if IS_FROZEN:
         return [sys.executable, "--internal-plan"]
@@ -1634,6 +1641,7 @@ class MediaState:
                         text=True,
                         encoding="utf-8",
                         errors="replace",
+                        env=_utf8_env(),
                     )
                     assert fproc.stdout is not None
                     for line in fproc.stdout:
@@ -1671,6 +1679,7 @@ class MediaState:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    env=_utf8_env(),
                 )
                 assert proc.stdin is not None and proc.stdout is not None
                 proc.stdin.write(key + "\n")
@@ -1686,7 +1695,12 @@ class MediaState:
                     with self.lock:
                         self.analyze_job["running"] = False
                         self.analyze_job["status"] = "failed"
-                        self.analyze_job["error"] = self.analyze_job["logs"][-1] if self.analyze_job["logs"] else "Analyze failed"
+                        logs = self.analyze_job["logs"]
+                        err_line = next(
+                            (x for x in reversed(logs) if x.startswith("Error:") or "失败" in x or "错误" in x),
+                            logs[-1] if logs else "Analyze failed",
+                        )
+                        self.analyze_job["error"] = err_line
                         self.analyze_job["finished_at"] = time.time()
                     return
                 with self.lock:
@@ -4264,6 +4278,12 @@ def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
 
 
 def main():
+    for _stream in (sys.stdout, sys.stderr):
+        if _stream is not None and hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     if len(sys.argv) >= 2 and sys.argv[1] == "--internal-plan":
         sys.argv = ["plan_by_chat.py"] + sys.argv[2:]
         plan_by_chat.main()
@@ -4323,10 +4343,12 @@ def main():
 
 
 if __name__ == "__main__":
+    _is_internal = len(sys.argv) >= 2 and sys.argv[1] in ("--internal-plan", "--internal-fetch-sqlcipher")
+    _can_pause = IS_FROZEN and not _is_internal and bool(sys.stdin and sys.stdin.isatty())
     try:
         main()
     except SystemExit as exc:
-        if IS_FROZEN and exc.code not in (0, None):
+        if _can_pause and exc.code not in (0, None):
             print(exc, flush=True)
             try:
                 input("\n按回车键退出...")
@@ -4334,7 +4356,7 @@ if __name__ == "__main__":
                 pass
         raise
     except Exception as exc:
-        if IS_FROZEN:
+        if _can_pause:
             print(f"\n启动失败: {exc}", flush=True)
             try:
                 input("\n按回车键退出...")
