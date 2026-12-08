@@ -33,7 +33,7 @@
 ---
 
 ## 一键安装与启动（Windows）
-
+### 如果你懒得看，可以直接把GitHub链接甩给你的agent，我相信它会安排的
 ### 环境要求
 - Windows 10 / 11
 - Python 3.9+（推荐 Python 3.12，安装时勾选 *Add python.exe to PATH*）
