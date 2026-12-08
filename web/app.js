@@ -35,6 +35,7 @@
     chats: [],
     settings: loadSettings(),
     planItems: new Map(),          // Unified cleanup plan cart: key -> { key, type, tag, title, scope, payload, estBytes }
+    planImpact: null,              // Live cross-chat impact snapshot from POST /api/plan-impact
     pickedFiles: new Map(),        // Explicitly checked individual files: rel -> item
     excludedFiles: new Map(),      // Individual files excluded from bulk plan rules: rel -> item snapshot
     lastPickedIdx: -1,             // For Shift+Click range selection on media cards
@@ -70,6 +71,8 @@
   let galleryObserver = null;
   let videoObserver = null;
   let gallerySeq = 0;
+  let planImpactTimer = null;
+  let planImpactSeq = 0;
   const activeInlineVideos = new Set();  // poster DOM nodes currently mounted with inline <video>
   const bootingInlineVideos = new Set(); // videos currently loading their first frame
   const pendingInlineVideos = new Set(); // visible poster nodes queued for staggered boot
@@ -731,7 +734,7 @@
     };
   }
 
-  function makeMonthChatPlanEntry(month, scObj, folders) {
+  function makeMonthChatPlanEntry(month, scObj, folders, includeShared = false) {
     const fKey = folders.slice().sort().join(",");
     const tok = `${month}|${scObj.kind}:${scObj.id}`;
     return {
@@ -740,7 +743,7 @@
       tagCls: scObj.kind,
       title: `${month} · ${scObj.name}`,
       scope: `${folders.join(", ")} · ${variantLabel("all")}`,
-      estBytes: scObj.unique_bytes || scObj.bytes || 0,
+      estBytes: includeShared ? (scObj.bytes || 0) : (scObj.unique_bytes || scObj.bytes || 0),
       payload: {
         type: "month_chat",
         month,
@@ -749,13 +752,14 @@
         name: scObj.name,
         folders: folders.slice(),
         variant: "all",
+        include_shared: Boolean(includeShared),
       },
     };
   }
 
   function pruneRedundantManualPicks() {
     for (const [rel, item] of Array.from(state.pickedFiles.entries())) {
-      if (isItemCoveredByBulkPlan(item)) state.pickedFiles.delete(rel);
+      if (isItemDeletedByBulkPlan(item, false)) state.pickedFiles.delete(rel);
     }
     syncManualPlanEntry();
   }
@@ -764,7 +768,13 @@
     const el = document.getElementById("sidebarLegend");
     if (!el) return;
     const chatReady = Boolean(state.overview?.chat_ready);
-    if (state.tab === "months" || ((state.tab === "groups" || state.tab === "friends") && chatReady)) {
+    if ((state.tab === "groups" || state.tab === "friends") && chatReady) {
+      el.classList.remove("hidden");
+      el.innerHTML = `
+        <span class="legend-pill is-view"><i class="legend-dot is-view"></i>蓝=查看</span>
+        <span class="legend-pill is-del"><i class="legend-dot is-del"></i>红=删独享</span>
+        <span class="legend-pill is-gold"><i class="legend-dot is-gold"></i>✦ 金=含跨会话共用</span>`;
+    } else if (state.tab === "months") {
       el.classList.remove("hidden");
       el.innerHTML = `
         <span class="legend-pill is-view"><i class="legend-dot is-view"></i>蓝框 = 筛选查看</span>
@@ -1431,6 +1441,16 @@
     return out;
   }
 
+  function isChatForceShared(kind, id) {
+    for (const entry of state.planItems.values()) {
+      const p = entry.payload;
+      if ((p?.type === "chat" || p?.type === "month_chat") && p.kind === kind && p.id === id && Boolean(p.include_shared)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   function clearChatDeletePlans(kind, id) {
     const syncKey = `${kind}:${id}`;
     for (const [k, entry] of Array.from(state.planItems.entries())) {
@@ -1443,18 +1463,55 @@
     pruneOrphanExclusions();
   }
 
-  function setChatDeleteScope(chat, monthsArr, folders) {
+  function setChatDeleteScope(chat, monthsArr, folders, includeShared = undefined) {
     const syncKey = `${chat.kind}:${chat.id}`;
+    const effGold = includeShared === undefined ? isChatForceShared(chat.kind, chat.id) : Boolean(includeShared);
     clearChatDeletePlans(chat.kind, chat.id);
     if (monthsArr === null) {
       state.selectedChats.set(syncKey, chat);
-      addChatToPlan(chat, [], folders, "all");
-      clearExclusionsForPayload({ type: "chat", kind: chat.kind, id: chat.id, months: [], folders, variant: "all" });
+      addChatToPlan(chat, [], folders, "all", effGold);
+      clearExclusionsForPayload({ type: "chat", kind: chat.kind, id: chat.id, months: [], folders, variant: "all", include_shared: effGold });
     } else if (monthsArr.length > 0) {
       state.selectedChats.set(syncKey, chat);
-      addChatToPlan(chat, monthsArr, folders, "all");
-      clearExclusionsForPayload({ type: "chat", kind: chat.kind, id: chat.id, months: monthsArr, folders, variant: "all" });
+      addChatToPlan(chat, monthsArr, folders, "all", effGold);
+      clearExclusionsForPayload({ type: "chat", kind: chat.kind, id: chat.id, months: monthsArr, folders, variant: "all", include_shared: effGold });
     }
+  }
+
+  function setChatIncludeShared(chat, wantGold, effFolders) {
+    const syncKey = `${chat.kind}:${chat.id}`;
+    const existingEntries = [];
+    for (const entry of state.planItems.values()) {
+      const p = entry.payload;
+      if ((p?.type === "chat" || p?.type === "month_chat") && p.kind === chat.kind && p.id === chat.id) {
+        existingEntries.push(entry);
+      }
+    }
+    if (existingEntries.length > 0) {
+      existingEntries.forEach((entry) => {
+        entry.payload.include_shared = Boolean(wantGold);
+        if (entry.payload.type === "chat" && (!entry.payload.months || entry.payload.months.length === 0)) {
+          entry.estBytes = wantGold ? (chat.bytes || 0) : (chat.unique_bytes || 0);
+        }
+        if (wantGold) clearExclusionsForPayload(entry.payload);
+      });
+      if (wantGold) pruneRedundantManualPicks();
+    } else if (wantGold) {
+      state.gallery.folders = new Set(effFolders);
+      syncGalleryFolderCheckboxes();
+      setChatDeleteScope(chat, null, effFolders, true);
+      pruneRedundantManualPicks();
+      if (state.activeView?.kind === chat.kind && state.activeView?.id === chat.id) {
+        loadGallery(false);
+      } else {
+        openChatView(chat);
+      }
+    }
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderInspectorActions();
+    if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    else if (state.tab === "months") renderMonthsTree();
   }
 
   function applyChatsMultiView(fallbackChat) {
@@ -1520,12 +1577,53 @@
       const delWhole = isChatWholeMarkedDelete(c.kind, c.id);
       const delMonthsSet = getChatMarkedDeleteMonths(c.kind, c.id);
       const delSubCount = delMonthsSet.size;
+      const isDelAny = delWhole || delSubCount > 0;
+      const isGold = isChatForceShared(c.kind, c.id);
+      const imp = state.planImpact?.by_chat?.[key] || null;
       const active = (state.activeView?.kind === c.kind && state.activeView?.id === c.id)
         || (state.activeView?.kind === "multi_chats" && (viewWhole || viewSubCount > 0));
       const expanded = state.expandedChats.has(key);
       const cachedMonths = expanded ? state.chatMonthsCache.get(`${key}::${fKey}`) : null;
-      const uniqPct = (c.unique_bytes / maxBytes * 100).toFixed(1);
-      const sharedPct = (Math.max(0, c.bytes - c.unique_bytes) / maxBytes * 100).toFixed(1);
+
+      const sharedTotal = Math.max(0, (c.bytes || 0) - (c.unique_bytes || 0));
+      const uniqDel = imp ? Math.min(c.unique_bytes || 0, imp.unique_del_bytes || 0) : (delWhole ? (c.unique_bytes || 0) : 0);
+      const uniqKeep = Math.max(0, (c.unique_bytes || 0) - uniqDel);
+      const sharedDel = imp ? Math.min(sharedTotal, imp.shared_del_bytes || 0) : (delWhole && isGold ? sharedTotal : 0);
+      const sharedKeep = Math.max(0, sharedTotal - sharedDel);
+      const hasSpillover = !isGold && sharedDel > 0;
+
+      const uniqDelPct = (uniqDel / maxBytes * 100).toFixed(2);
+      const uniqKeepPct = (uniqKeep / maxBytes * 100).toFixed(2);
+      const sharedDelPct = (sharedDel / maxBytes * 100).toFixed(2);
+      const sharedKeepPct = (sharedKeep / maxBytes * 100).toFixed(2);
+
+      const barSegs = [
+        uniqDel > 0 ? `<div class="chat-bar-uniq-del" style="width:${uniqDelPct}%"></div>` : "",
+        uniqKeep > 0 ? `<div class="chat-bar-uniq" style="width:${uniqKeepPct}%"></div>` : "",
+        sharedDel > 0 ? `<div class="chat-bar-shared-del" style="width:${sharedDelPct}%"></div>` : "",
+        sharedKeep > 0 ? `<div class="chat-bar-shared" style="width:${sharedKeepPct}%"></div>` : "",
+      ].join("");
+
+      const barTitleParts = [
+        uniqDel > 0 ? `红色：待删独享 ${fmtBytes(uniqDel)}` : "",
+        uniqKeep > 0 ? `蓝色：保留独享 ${fmtBytes(uniqKeep)}` : "",
+        sharedDel > 0 ? `金色：待删跨会话共用 ${fmtBytes(sharedDel)}${hasSpillover ? "（由其他会话连带影响）" : ""}` : "",
+        sharedKeep > 0 ? `灰色：受保护共用 ${fmtBytes(sharedKeep)}` : "",
+      ].filter(Boolean);
+      const barTitle = barTitleParts.join(" · ") || "深色为该会话独享，浅色为与其他会话共用";
+
+      let impactTagHtml = "";
+      if (isGold && (uniqDel + sharedDel) > 0) {
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="金色强制清理：包含独享与跨会话共用">✦ 含共用将删 ${fmtBytes(uniqDel + sharedDel)}</span></div>`;
+      } else if (isDelAny && uniqDel > 0 && sharedDel > 0) {
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red">删独享 ${fmtBytes(uniqDel)}</span><span class="chat-impact-tag is-gold" title="同时受跨会话共用清理连带影响">✦ 连带 ${fmtBytes(sharedDel)}</span></div>`;
+      } else if (hasSpillover) {
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="其他会话勾选了跨会话共用或单选了共用文件，本会话中对应共用内容也将一并被删">✦ 跨会话连带删 ${fmtBytes(sharedDel)}</span></div>`;
+      } else if (isDelAny && uniqDel > 0) {
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red" title="安全红框：仅删独享部分，跨会话共用自动受保护">删独享 ${fmtBytes(uniqDel)}</span></div>`;
+      }
+
+      const hasShared = (c.shared_md5s || 0) > 0 || sharedTotal > 0;
       const initial = (Array.from((c.name || "?").trim())[0] || "?").toUpperCase();
 
       let subHtml = "";
@@ -1544,7 +1642,7 @@
                   <button class="btn-text chatmonth-view-invert-btn" data-key="${escapeHtml(key)}" type="button">反选</button>
                 </span>
                 <span class="month-sublist-actions">
-                  <span style="color:var(--danger)">删 ${delInChat}/${cachedMonths.length}</span>
+                  <span style="color:${isGold ? "var(--gold)" : "var(--danger)"}">删 ${delInChat}/${cachedMonths.length}</span>
                   <button class="btn-text btn-text-danger chatmonth-del-invert-btn" data-key="${escapeHtml(key)}" type="button">反选</button>
                 </span>
               </div>`
@@ -1553,17 +1651,18 @@
             const subKey = `${key}|${cm.month}`;
             const cmView = viewWhole || state.viewedChatMonths.has(subKey);
             const cmDel = delWhole || delMonthsSet.has(cm.month);
+            const cmGold = cmDel && isGold;
             const cmActive = state.activeView?.kind === "multi_chats"
               && state.activeView.chatMonths?.length === 1
               && state.activeView.chatMonths[0] === subKey
               && !state.activeView.wholeChats?.length;
             return `
-              <div class="subchat-row ${cmActive ? "active" : ""} ${cmDel ? "is-del" : ""}" data-subkey="${escapeHtml(subKey)}" data-chatkey="${escapeHtml(key)}" data-month="${escapeHtml(cm.month)}">
+              <div class="subchat-row ${cmActive ? "active" : ""} ${cmGold ? "is-gold" : (cmDel ? "is-del" : "")}" data-subkey="${escapeHtml(subKey)}" data-chatkey="${escapeHtml(key)}" data-month="${escapeHtml(cm.month)}">
                 <input type="checkbox" class="chat-check chatmonth-view-check" data-subkey="${escapeHtml(subKey)}" title="蓝框：筛选查看该月" ${cmView ? "checked" : ""} />
                 <span class="subchat-tag group">月</span>
                 <span class="subchat-name" title="${escapeHtml(cm.month)} · ${cm.files} 项">${escapeHtml(cm.month)} <small style="color:var(--text-3);font-weight:400">· ${cm.files.toLocaleString()} 项</small></span>
                 <span class="subchat-size">${fmtBytes(cm.bytes)}</span>
-                <label class="month-del-slot ${cmDel ? "is-checked" : ""}" title="红框：标记/取消删除该会话此月份">
+                <label class="month-del-slot ${cmGold ? "is-gold" : (cmDel ? "is-checked" : "")}" title="${cmGold ? "金色：该月含跨会话共用待清理" : "红框：标记/取消删除该会话此月份"}">
                   <input type="checkbox" class="del-check chatmonth-del-check" data-subkey="${escapeHtml(subKey)}" ${cmDel ? "checked" : ""} />
                 </label>
               </div>`;
@@ -1571,9 +1670,17 @@
         }
       }
 
+      const rowCls = [
+        "chat-row",
+        "month-row-grid",
+        active ? "active" : "",
+        isGold ? "is-gold" : (isDelAny ? "is-del" : ""),
+        hasSpillover ? "is-gold-spillover" : "",
+      ].filter(Boolean).join(" ");
+
       return `
         <div class="month-group-wrap">
-          <div class="chat-row month-row-grid ${active ? "active" : ""} ${delWhole || delSubCount > 0 ? "is-del" : ""}" data-key="${escapeHtml(key)}">
+          <div class="${rowCls}" data-key="${escapeHtml(key)}">
             <button class="month-expand-btn ${expanded ? "expanded" : ""}" data-expand-chat="${escapeHtml(key)}" title="展开该会话各月占比" type="button">
               <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="m9 18 6-6-6-6"/></svg>
             </button>
@@ -1582,16 +1689,14 @@
             <div class="chat-main">
               <div class="chat-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</div>
               <div class="chat-meta">${escapeHtml(c.qq_number || c.id)} · 独享 ${fmtBytes(c.unique_bytes)}</div>
-              <div class="chat-bar-wrap" title="深色为该会话独享可释放，浅色为与其他会话共用（清理时自动保护）">
-                <div class="chat-bar-uniq" style="width:${uniqPct}%"></div>
-                <div class="chat-bar-shared" style="width:${sharedPct}%"></div>
-              </div>
+              <div class="chat-bar-wrap" title="${escapeHtml(barTitle)}">${barSegs}</div>
+              ${impactTagHtml}
             </div>
             <div class="chat-size">
               <span class="chat-size-main">${fmtBytes(c.bytes)}</span>
               <span class="chat-size-sub">${c.files.toLocaleString()} 项</span>
             </div>
-            <label class="month-del-slot ${delWhole || delSubCount > 0 ? "is-checked" : ""}" title="红框：标记/取消该会话全部月份加入清理计划">
+            <label class="month-del-slot ${isGold ? "is-gold" : (isDelAny ? "is-checked" : "")}" title="${isGold ? "金色模式（含跨会话共用）· 再点取消清理" : (isDelAny && hasShared ? "红框模式（仅删独享）· 再点升级为金色（含跨会话共用）" : "点 1 下红框仅删独享，再点升级金色含跨会话共用")}">
               <input type="checkbox" class="del-check chat-del-check" data-key="${escapeHtml(key)}" ${delWhole ? "checked" : ""} />
             </label>
           </div>
@@ -1692,7 +1797,7 @@
       });
     });
 
-    // Bind 1st-level chat rows: click, blue view checkbox, red delete checkbox
+    // Bind 1st-level chat rows: click, blue view checkbox, 3-state delete checkbox (none -> red -> gold -> none)
     listEl.querySelectorAll(".chat-row[data-key]").forEach((row) => {
       const key = row.dataset.key;
       const chat = state.chats.find((c) => `${c.kind}:${c.id}` === key);
@@ -1718,17 +1823,29 @@
       const delCb = row.querySelector(".chat-del-check");
       delSlot.addEventListener("click", (e) => e.stopPropagation());
       delCb.addEventListener("change", () => {
-        if (delCb.checked) {
+        const wasWhole = isChatWholeMarkedDelete(chat.kind, chat.id);
+        const wasSub = getChatMarkedDeleteMonths(chat.kind, chat.id).size > 0;
+        const wasGold = isChatForceShared(chat.kind, chat.id);
+        const hasShared = (chat.shared_md5s || 0) > 0 || ((chat.bytes || 0) > (chat.unique_bytes || 0));
+
+        if (!wasWhole && !wasSub) {
+          // Tier 0 -> Tier 1 (Safe Red: unique-only)
           state.gallery.folders = new Set(effFolders);
           syncGalleryFolderCheckboxes();
-          setChatDeleteScope(chat, null, effFolders);
+          setChatDeleteScope(chat, null, effFolders, false);
           pruneRedundantManualPicks();
           if (state.activeView?.kind === chat.kind && state.activeView?.id === chat.id) {
             loadGallery(false);
           } else {
             openChatView(chat);
           }
+        } else if (!wasGold && hasShared) {
+          // Tier 1 (Red) -> Tier 2 (24K Gold: include cross-chat shared!)
+          setChatIncludeShared(chat, true, effFolders);
+          showToast(`✦ 已升级为金色清理：${chat.name} 含跨会话共用一并加入清单`);
+          return;
         } else {
+          // Tier 2 (Gold) or Red (no shared) -> Tier 0 (Off)
           clearChatDeletePlans(chat.kind, chat.id);
         }
         syncVisibleCardSelections();
@@ -1890,9 +2007,60 @@
     return false;
   }
 
+  function isItemDeletedByBulkPlan(item, useActiveViewFallback = true) {
+    if (!item) return false;
+    const matchedPayloads = [];
+    for (const entry of state.planItems.values()) {
+      if (itemMatchesPlanPayload(item, entry.payload, useActiveViewFallback)) {
+        matchedPayloads.push(entry.payload);
+      }
+    }
+    if (!matchedPayloads.length) return false;
+    const sharedCount = Number(item.shared_count || 0);
+    if (sharedCount <= 1) return true;
+
+    for (const p of matchedPayloads) {
+      if (p.type === "month" || p.type === "orphans" || p.type === "legacy_unmatched") return true;
+      if (Boolean(p.include_shared)) return true;
+    }
+
+    // Check if ALL referencing chats are selected (mutual red deletion deletes shared files)
+    const srcs = Array.isArray(item.sources) ? item.sources : [];
+    const totalRefs = Number(item.sources_total || sharedCount);
+    if (srcs.length >= totalRefs && totalRefs > 0) {
+      const allSelectedChats = new Set();
+      for (const entry of state.planItems.values()) {
+        const ep = entry.payload;
+        if ((ep?.type === "chat" || ep?.type === "month_chat") && (ep.kind === "group" || ep.kind === "friend")) {
+          allSelectedChats.add(`${ep.kind}:${ep.id}`);
+        }
+      }
+      if (srcs.every((s) => allSelectedChats.has(`${s.kind}:${s.id}`))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getItemSelectionState(item) {
+    if (!item) return "none";
+    const isShared = Number(item.shared_count || 0) > 1;
+    if (state.pickedFiles.has(item.rel)) {
+      return isShared ? "gold" : "red";
+    }
+    if (isItemDeletedByBulkPlan(item, true)) {
+      if (state.excludedFiles.has(item.rel)) return "none";
+      return isShared ? "gold" : "red";
+    }
+    if (isShared && isItemCoveredByBulkPlan(item, true)) {
+      return "protected";
+    }
+    return "none";
+  }
+
   function pruneOrphanExclusions() {
     for (const [rel, item] of Array.from(state.excludedFiles.entries())) {
-      if (!isItemCoveredByBulkPlan(item, false)) {
+      if (!isItemDeletedByBulkPlan(item, false)) {
         state.excludedFiles.delete(rel);
       }
     }
@@ -1919,10 +2087,8 @@
   }
 
   function isItemSelected(item) {
-    if (!item) return false;
-    if (state.pickedFiles.has(item.rel)) return true;
-    if (isItemCoveredByBulkPlan(item, true) && !state.excludedFiles.has(item.rel)) return true;
-    return false;
+    const st = getItemSelectionState(item);
+    return st === "red" || st === "gold";
   }
 
   function syncManualPlanEntry() {
@@ -1943,6 +2109,26 @@
     }
   }
 
+  function applyCardSelectionClasses(card, item) {
+    const st = getItemSelectionState(item);
+    const sel = st === "red" || st === "gold";
+    card.classList.toggle("is-selected", st === "red");
+    card.classList.toggle("is-selected-gold", st === "gold");
+    card.classList.toggle("is-protected", st === "protected");
+    const cb = card.querySelector(".card-select-cb");
+    if (cb) cb.checked = sel;
+    const wrap = card.querySelector(".card-select-wrap");
+    if (wrap) {
+      wrap.title = st === "gold"
+        ? "✦ 已标记清理（含跨会话共用，将同步从其他会话移除）· 点击取消"
+        : st === "protected"
+          ? "🔒 跨会话共用已受安全保护（当前不会被删）· 点击可单独强选加入清理"
+          : st === "red"
+            ? "已加入清理（独享文件）· 点击取消保留"
+            : "勾选/取消该文件（支持 Shift 连选）";
+    }
+  }
+
   function syncVisibleCardSelections() {
     const grid = document.getElementById("galleryGrid");
     if (!grid) return;
@@ -1950,10 +2136,7 @@
       const idx = Number(card.dataset.idx);
       const item = state.gallery.items[idx];
       if (!item) return;
-      const sel = isItemSelected(item);
-      card.classList.toggle("is-selected", sel);
-      const cb = card.querySelector(".card-select-cb");
-      if (cb) cb.checked = sel;
+      applyCardSelectionClasses(card, item);
     });
     updateLightboxSelectBtn();
   }
@@ -1963,7 +2146,7 @@
     const rels = (Array.isArray(item.collapsed_rels) && item.collapsed_rels.length > 1)
       ? item.collapsed_rels
       : [item.rel];
-    const covered = isItemCoveredByBulkPlan(item, true);
+    const coveredByDelete = isItemDeletedByBulkPlan(item, true);
     const v = state.activeView;
     const originViewKind = v?.kind || "";
     const originChatKey = (v && (v.kind === "group" || v.kind === "friend")) ? `${v.kind}:${v.id}` : "";
@@ -1971,7 +2154,7 @@
     for (const rel of rels) {
       const targetItem = rel === item.rel ? item : { ...item, rel };
       if (wantSelected) {
-        if (covered) {
+        if (coveredByDelete) {
           state.excludedFiles.delete(rel);
           state.pickedFiles.delete(rel);
         } else {
@@ -1979,7 +2162,7 @@
         }
       } else {
         state.pickedFiles.delete(rel);
-        if (covered) {
+        if (coveredByDelete) {
           state.excludedFiles.set(rel, {
             ...targetItem,
             _originViewKind: originViewKind,
@@ -2026,7 +2209,7 @@
     renderInspectorActions();
   }
 
-  function addChatToPlan(chat, months, folders, variant) {
+  function addChatToPlan(chat, months, folders, variant, includeShared = false) {
     const syncKey = `${chat.kind}:${chat.id}`;
     const mKey = months.length ? months.slice().sort().join(",") : "ALL";
     const fKey = folders.slice().sort().join(",");
@@ -2039,7 +2222,7 @@
       tagCls: chat.kind,
       title: chat.name,
       scope: `${mDesc} · ${folders.join(", ")} · ${variantLabel(variant)}`,
-      estBytes: months.length ? 0 : (chat.unique_bytes || 0),
+      estBytes: months.length ? 0 : (includeShared ? (chat.bytes || 0) : (chat.unique_bytes || 0)),
       payload: {
         type: "chat",
         kind: chat.kind,
@@ -2048,6 +2231,7 @@
         months,
         folders,
         variant,
+        include_shared: Boolean(includeShared),
       },
     });
   }
@@ -2279,6 +2463,33 @@
     renderInspectorActions();
   }
 
+  function isPlanEntryCoveredWithGold(targetEntry) {
+    const tp = targetEntry?.payload;
+    if (!tp || (tp.type !== "chat" && tp.type !== "month_chat")) return false;
+    const tFolders = tp.folders || ALL_FOLDERS;
+    const tMonths = tp.months || [];
+    const tVariant = tp.variant || "all";
+
+    for (const existing of state.planItems.values()) {
+      const ep = existing.payload;
+      if (!ep || ep.type !== tp.type || !ep.include_shared) continue;
+      const eFolders = ep.folders || ALL_FOLDERS;
+      const eMonths = ep.months || [];
+      const eVariant = ep.variant || "all";
+
+      const sameTarget =
+        (tp.type === "chat" && ep.kind === tp.kind && ep.id === tp.id)
+        || (tp.type === "month_chat" && ep.month === tp.month && ep.kind === tp.kind && ep.id === tp.id);
+      if (!sameTarget) continue;
+
+      const foldersCovered = tFolders.every((f) => eFolders.includes(f));
+      const variantCovered = eVariant === "all" || eVariant === tVariant;
+      const monthsCovered = eMonths.length === 0 || (tMonths.length > 0 && tMonths.every((m) => eMonths.includes(m)));
+      if (foldersCovered && variantCovered && monthsCovered) return true;
+    }
+    return false;
+  }
+
   function renderInspectorActions() {
     const el = document.getElementById("inspectorActions");
     const v = state.activeView;
@@ -2292,14 +2503,33 @@
       return;
     }
     const allInPlan = entries.every((e) => isPlanEntryCovered(e));
+    const chatEntries = entries.filter((e) =>
+      (e.payload?.type === "chat" || e.payload?.type === "month_chat")
+      && (e.payload.kind === "group" || e.payload.kind === "friend")
+    );
+    const hasSharedPotential = chatEntries.length > 0 && (
+      (v.chat?.shared_md5s || 0) > 0
+      || (v.singleMonthObj?.shared_md5s || 0) > 0
+      || state.gallery.totalBytes > state.gallery.uniqueBytes
+      || chatEntries.some((e) => isPlanEntryCoveredWithGold(e))
+    );
+    const allGold = chatEntries.length > 0 && chatEntries.every((e) => isPlanEntryCoveredWithGold(e));
+
     const viewExcludedRels = getExcludedInCurrentView();
     const exclCount = viewExcludedRels.length;
     const pickedCount = state.pickedFiles.size;
-    const label = allInPlan
-      ? `🗑 已加入清理 ✓${exclCount ? `（当前视图排除 ${exclCount} 张）` : ""}`
-      : entries.length > 1
-        ? `🗑 全选当前 ${entries.length} 项加入清理`
-        : "🗑 全选当前类型加入清理";
+    let label = "";
+    let redBtnCls = allInPlan ? "btn-danger" : "btn-danger-outline";
+    if (allInPlan && allGold) {
+      label = `🗑 移出清理计划`;
+      redBtnCls = "btn-danger-outline";
+    } else if (allInPlan) {
+      label = `${hasSharedPotential ? "🗑 已选独享加入清理 ✓" : "🗑 已加入清理 ✓"}${exclCount ? `（排除 ${exclCount} 张）` : ""}`;
+    } else if (entries.length > 1) {
+      label = hasSharedPotential ? `🗑 仅删独享 (${entries.length} 项)` : `🗑 全选当前 ${entries.length} 项加入清理`;
+    } else {
+      label = hasSharedPotential ? "🗑 仅删独享加入清理" : "🗑 全选当前类型加入清理";
+    }
 
     const extraBtns = [];
     if (exclCount > 0) {
@@ -2309,9 +2539,14 @@
       extraBtns.push(`<button class="btn btn-ghost" id="clearPickedBtn" type="button" title="清空逐张勾选的单张文件">清空单选 (${pickedCount})</button>`);
     }
 
+    const goldBtnHtml = hasSharedPotential
+      ? `<button class="btn ${allGold ? "btn-gold" : "btn-gold-outline"}" id="toggleGoldPlanBtn" type="button" title="${allGold ? "已开启金色模式：连同跨会话共用内容一并清理，点击降级回仅删独享" : "金色等级：连同此会话被其他群聊/好友共用的媒体一并加入清理清单"}">${allGold ? `✦ 已含跨会话共用 ✓${exclCount ? `（排除 ${exclCount} 张）` : ""}` : (allInPlan ? "✦ 升级：含跨会话共用一起删" : "✦ 含跨会话共用一起删")}</button>`
+      : "";
+
     el.innerHTML = `
       ${extraBtns.join("")}
-      <button class="btn ${allInPlan ? "btn-danger" : "btn-danger-outline"}" id="toggleActivePlanBtn" type="button">${label}</button>`;
+      <button class="btn ${redBtnCls}" id="toggleActivePlanBtn" type="button">${label}</button>
+      ${goldBtnHtml}`;
 
     const clearExclBtn = document.getElementById("clearExclBtn");
     if (clearExclBtn) {
@@ -2334,42 +2569,98 @@
         showToast("已清空单张勾选");
       };
     }
+
+    const applyViewEntries = (wantGold) => {
+      entries.forEach((e) => {
+        const tp = e.payload;
+        const isChatTarget = (tp?.type === "chat" || tp?.type === "month_chat") && (tp.kind === "group" || tp.kind === "friend");
+        if (isChatTarget) {
+          tp.include_shared = Boolean(wantGold);
+          if (wantGold && v.kind === tp.kind && v.id === tp.id) {
+            e.estBytes = state.gallery.totalBytes || v.chat?.bytes || e.estBytes;
+          }
+        }
+        if (tp && tp.type === "chat") {
+          for (const [k, ex] of Array.from(state.planItems.entries())) {
+            const ep = ex.payload;
+            if (ep && ep.type === "chat" && ep.kind === tp.kind && ep.id === tp.id
+              && (ep.variant || "all") === (tp.variant || "all")
+              && JSON.stringify((ep.months || []).slice().sort()) === JSON.stringify((tp.months || []).slice().sort())) {
+              state.planItems.delete(k);
+            }
+          }
+        } else if (tp && tp.type === "month_chat") {
+          for (const [k, ex] of Array.from(state.planItems.entries())) {
+            const ep = ex.payload;
+            if (ep && ep.type === "month_chat" && ep.month === tp.month && ep.kind === tp.kind && ep.id === tp.id
+              && (ep.variant || "all") === (tp.variant || "all")) {
+              state.planItems.delete(k);
+            }
+          }
+        }
+        state.planItems.set(e.key, e);
+        if (e.chatSyncKey) {
+          const chatObj = v.chat || state.chats.find((c) => `${c.kind}:${c.id}` === e.chatSyncKey);
+          if (chatObj) state.selectedChats.set(e.chatSyncKey, chatObj);
+        }
+        clearExclusionsForPayload(e.payload);
+      });
+      pruneRedundantManualPicks();
+      if (state.tab === "groups" || state.tab === "friends") renderChatList();
+      else if (state.tab === "months") renderMonthsTree();
+      else if (state.tab === "legacy") renderLegacySidebar();
+      syncVisibleCardSelections();
+      updateSelectionDock();
+      renderInspectorActions();
+    };
+
     document.getElementById("toggleActivePlanBtn").onclick = () => {
       if (allInPlan) {
         removeCoveredPlanEntries(entries);
         showToast("已取消当前筛选全选");
       } else {
-        entries.forEach((e) => {
-          // Replace narrower same-target entries to avoid duplicate plan rows when expanding folder selection
-          const tp = e.payload;
-          if (tp && tp.type === "chat") {
-            for (const [k, ex] of Array.from(state.planItems.entries())) {
-              const ep = ex.payload;
-              if (ep && ep.type === "chat" && ep.kind === tp.kind && ep.id === tp.id
-                && (ep.variant || "all") === (tp.variant || "all")
-                && JSON.stringify((ep.months || []).slice().sort()) === JSON.stringify((tp.months || []).slice().sort())) {
-                state.planItems.delete(k);
-              }
-            }
-          }
-          state.planItems.set(e.key, e);
-          if (e.chatSyncKey && v.chat) state.selectedChats.set(e.chatSyncKey, v.chat);
-          clearExclusionsForPayload(e.payload);
-        });
-        // Remove redundant manual picks that are now covered by the bulk rule
-        for (const [rel, item] of Array.from(state.pickedFiles.entries())) {
-          if (isItemCoveredByBulkPlan(item, true)) state.pickedFiles.delete(rel);
-        }
-        syncManualPlanEntry();
-        if (state.tab === "groups" || state.tab === "friends") renderChatList();
-        else if (state.tab === "months") renderMonthsTree();
-        else if (state.tab === "legacy") renderLegacySidebar();
-        syncVisibleCardSelections();
-        updateSelectionDock();
-        renderInspectorActions();
-        showToast("已全选当前筛选类型加入清理，可在卡片左上角逐张取消保留");
+        applyViewEntries(false);
+        showToast(hasSharedPotential
+          ? "已加入安全红框清理（仅删独享，跨会话共用自动受保护）"
+          : "已全选当前筛选类型加入清理，可在卡片左上角逐张取消保留");
       }
     };
+
+    const goldBtn = document.getElementById("toggleGoldPlanBtn");
+    if (goldBtn) {
+      goldBtn.onclick = () => {
+        if (allGold) {
+          // Downgrade covering chat/month_chat entries back to Safe Red (include_shared = false)
+          chatEntries.forEach((te) => {
+            const tp = te.payload;
+            for (const existing of state.planItems.values()) {
+              const ep = existing.payload;
+              if (!ep || ep.type !== tp.type) continue;
+              const sameTarget =
+                (tp.type === "chat" && ep.kind === tp.kind && ep.id === tp.id)
+                || (tp.type === "month_chat" && ep.month === tp.month && ep.kind === tp.kind && ep.id === tp.id);
+              if (sameTarget) {
+                ep.include_shared = false;
+                if (ep.type === "chat" && (!ep.months || ep.months.length === 0)) {
+                  const cObj = state.chats.find((c) => c.kind === ep.kind && c.id === ep.id) || v.chat;
+                  if (cObj) existing.estBytes = cObj.unique_bytes || 0;
+                }
+              }
+            }
+          });
+          pruneOrphanExclusions();
+          if (state.tab === "groups" || state.tab === "friends") renderChatList();
+          else if (state.tab === "months") renderMonthsTree();
+          syncVisibleCardSelections();
+          updateSelectionDock();
+          renderInspectorActions();
+          showToast("已降级为安全红框（仅删独享，跨会话共用恢复保护）");
+        } else {
+          applyViewEntries(true);
+          showToast("✦ 已开启金色强制清理：跨会话共用文件也将一并删除（左侧所有关联会话将同步标金）");
+        }
+      };
+    }
   }
 
   function renderPlanCartList() {
@@ -2388,15 +2679,20 @@
           <button class="cart-remove-btn" id="cartClearExclBtn" title="清空所有排除列表" type="button">&times;</button>
         </div>`
       : "";
-    listEl.innerHTML = Array.from(state.planItems.values()).map((it) => `
+    listEl.innerHTML = Array.from(state.planItems.values()).map((it) => {
+      const goldTag = it.payload?.include_shared
+        ? `<span class="cart-gold-tag" title="金色等级：含跨会话共用文件">✦ 含共用</span>`
+        : "";
+      return `
       <div class="cart-item">
         <span class="subchat-tag ${escapeHtml(it.tagCls || "")}">${escapeHtml(it.tag || "项")}</span>
         <div class="cart-item-main">
-          <div class="cart-item-title" title="${escapeHtml(it.title)}">${escapeHtml(it.title)}</div>
+          <div class="cart-item-title" title="${escapeHtml(it.title)}">${escapeHtml(it.title)}${goldTag}</div>
           <div class="cart-item-sub">${escapeHtml(it.scope)}${it.estBytes > 0 ? ` · 约 ${fmtBytes(it.estBytes)}` : ""}</div>
         </div>
         <button class="cart-remove-btn" data-remove-key="${escapeHtml(it.key)}" title="移出计划" type="button">&times;</button>
-      </div>`).join("") + exclNote;
+      </div>`;
+    }).join("") + exclNote;
 
     listEl.querySelectorAll(".cart-remove-btn[data-remove-key]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
@@ -2418,23 +2714,32 @@
     }
   }
 
-  function updateSelectionDock() {
+  function renderDockSummary() {
     const dock = document.getElementById("selectionDock");
     const count = state.planItems.size;
     if (count === 0) {
       dock.classList.add("hidden");
+      dock.classList.remove("has-gold");
       document.getElementById("planCartPopover").classList.add("hidden");
       return;
     }
     dock.classList.remove("hidden");
     let estBytes = 0;
+    let hasGoldRule = false;
     const typeCounts = { chat: 0, month: 0, month_chat: 0, orphans: 0, legacy_unmatched: 0, files: 0 };
     state.planItems.forEach((it) => {
       estBytes += it.estBytes || 0;
       const t = it.payload?.type;
+      if (it.payload?.include_shared) hasGoldRule = true;
       if (t === "files") typeCounts.files += (it.payload.rels || []).length;
       else if (t && t in typeCounts) typeCounts[t]++;
     });
+    const imp = state.planImpact;
+    const sharedBytes = imp ? (imp.shared_bytes || 0) : 0;
+    const displayBytes = imp ? (imp.total_bytes || 0) : estBytes;
+    const hasGold = hasGoldRule || sharedBytes > 0;
+    dock.classList.toggle("has-gold", hasGold);
+
     const parts = [];
     if (typeCounts.chat) parts.push(`${typeCounts.chat} 个会话`);
     if (typeCounts.month) parts.push(`${typeCounts.month} 个整月`);
@@ -2443,9 +2748,59 @@
     if (typeCounts.legacy_unmatched) parts.push(`${typeCounts.legacy_unmatched} 项老QQ未对齐`);
     if (typeCounts.files) parts.push(`单选 ${typeCounts.files} 文件`);
     if (state.excludedFiles.size) parts.push(`排除保留 ${state.excludedFiles.size} 张`);
+
+    const sizeTxt = imp
+      ? ` · ${(imp.total_files || 0).toLocaleString()} 项 (${fmtBytes(displayBytes)})`
+      : (displayBytes > 0 ? ` · 约 ${fmtBytes(displayBytes)}` : "");
+    const goldPill = sharedBytes > 0
+      ? `<span class="dock-gold-pill" title="包含跨会话共用文件，删除后所有相关会话中该文件均会移除">✦ 含共用 ${fmtBytes(sharedBytes)}</span>`
+      : "";
+
     document.getElementById("dockCount").textContent = `清理计划 · ${count} 项`;
-    document.getElementById("dockMeta").textContent = `${parts.join(" + ")}${estBytes > 0 ? ` · 约 ${fmtBytes(estBytes)}` : ""}（点此展开明细）`;
+    document.getElementById("dockMeta").innerHTML = `${escapeHtml(parts.join(" + ") + sizeTxt)}${goldPill}`;
+  }
+
+  function schedulePlanImpactRefresh(immediate = false) {
+    clearTimeout(planImpactTimer);
+    if (state.planItems.size === 0) {
+      planImpactSeq += 1;
+      const hadImpact = Boolean(state.planImpact);
+      state.planImpact = null;
+      if (hadImpact && (state.tab === "groups" || state.tab === "friends")) {
+        renderChatList();
+      }
+      return;
+    }
+    const seq = ++planImpactSeq;
+    const run = async () => {
+      const items = Array.from(state.planItems.values()).map((it) => it.payload);
+      const excludeRels = Array.from(state.excludedFiles.keys());
+      const sbFolders = getSidebarFolders();
+      const folders = sbFolders.length ? sbFolders : ALL_FOLDERS;
+      try {
+        const res = await apiPost("/api/plan-impact", {
+          items,
+          exclude_rels: excludeRels,
+          folders,
+        });
+        if (seq !== planImpactSeq) return;
+        state.planImpact = res;
+        renderDockSummary();
+        if (state.tab === "groups" || state.tab === "friends") {
+          renderChatList();
+        }
+      } catch {
+        // Non-fatal: fallback to local estimates
+      }
+    };
+    if (immediate) run();
+    else planImpactTimer = setTimeout(run, 60);
+  }
+
+  function updateSelectionDock() {
+    renderDockSummary();
     renderPlanCartList();
+    schedulePlanImpactRefresh();
   }
 
   function selectView(view) {
@@ -2515,8 +2870,9 @@
 
   function createMediaCardElement(item, idx, showSourceStrip) {
     const card = document.createElement("div");
-    const selected = isItemSelected(item);
-    card.className = `media-card${selected ? " is-selected" : ""}`;
+    const selState = getItemSelectionState(item);
+    const selected = selState === "red" || selState === "gold";
+    card.className = "media-card";
     card.dataset.idx = String(idx);
 
     const mediaUrl = `/api/media?rel=${encodeURIComponent(item.rel)}`;
@@ -2658,6 +3014,7 @@
         <span class="media-month">${escapeHtml(item.month || fmtDate(item.mtime))}</span>
       </div>
       ${sourceHtml}`;
+    applyCardSelectionClasses(card, item);
 
     // Single-file selection checkbox (supports Shift+Click range selection)
     const selWrap = card.querySelector(".card-select-wrap");
@@ -2862,6 +3219,7 @@
       state.gallery.uniqueBytes = data.unique_bytes;
 
       if (!append) {
+        renderInspectorActions();
         state.gallery.items = data.items || [];
         updateGalleryFolderBadges(data.folder_counts);
         const dupLbl = document.getElementById("collapseDupsLabel");
@@ -2936,9 +3294,17 @@
     if (!btn || state.lightboxIndex < 0) return;
     const item = state.gallery.items[state.lightboxIndex];
     if (!item) return;
-    const sel = isItemSelected(item);
-    btn.classList.toggle("is-selected", sel);
-    btn.textContent = sel ? "☑ 已标记待删" : "☐ 标记删除";
+    const st = getItemSelectionState(item);
+    btn.classList.toggle("is-selected", st === "red");
+    btn.classList.toggle("is-selected-gold", st === "gold");
+    btn.classList.toggle("is-protected", st === "protected");
+    btn.textContent = st === "gold"
+      ? "✦ 已标记清理（含共用）"
+      : st === "red"
+        ? "☑ 已标记待删"
+        : st === "protected"
+          ? "🔒 共用受保护 · 强选清理"
+          : "☐ 标记删除";
   }
 
   function openLightbox(idx) {
@@ -3153,12 +3519,23 @@
         ? `<div class="stat-tile"><span>清理模式</span><strong>按月筛选</strong></div>`
         : `<div class="stat-tile"><span>已自动保护共用 MD5</span><strong>${(res.protected_shared_md5s || 0).toLocaleString()} 个</strong></div>`;
 
-    document.getElementById("planStats").innerHTML = `
+    const hasForcedGold = (res.forced_shared_files || 0) > 0;
+    const goldTile = hasForcedGold
+      ? `<div class="stat-tile is-gold"><span>✦ 含跨会话共用（金色强制）</span><strong>${res.forced_shared_files.toLocaleString()} 项 · ${fmtBytes(res.forced_shared_bytes || 0)}</strong></div>`
+      : "";
+
+    const statsEl = document.getElementById("planStats");
+    statsEl.classList.toggle("has-4", hasForcedGold);
+    statsEl.innerHTML = `
       <div class="stat-tile"><span>预计删除文件</span><strong>${res.file_count.toLocaleString()} 个</strong></div>
       <div class="stat-tile"><span>预计释放空间</span><strong>${fmtBytes(res.total_bytes)}</strong></div>
-      ${thirdTile}`;
+      ${thirdTile}
+      ${goldTile}`;
 
-    document.getElementById("planProtectBanner").textContent = res.banner ||
+    const bannerEl = document.getElementById("planProtectBanner");
+    bannerEl.classList.toggle("is-gold-warn", hasForcedGold);
+    bannerEl.classList.toggle("info", !hasForcedGold);
+    bannerEl.textContent = res.banner ||
       `安全校验通过：已跳过 ${(res.protected_shared_md5s || 0).toLocaleString()} 个被其他未选中群聊/好友引用的共享 MD5 文件，不会影响其他会话显示，且绝不触碰文字数据库。`;
     document.getElementById("planCsvPath").textContent = res.csv_path;
 
@@ -3238,6 +3615,7 @@
       okBox.textContent = `清理完成！已删除 ${res.deleted_files.toLocaleString()} 个文件，共释放 ${fmtBytes(res.deleted_bytes)}。审计日志：${res.log_path}`;
       okBox.classList.remove("hidden");
       state.planItems.clear();
+      state.planImpact = null;
       state.pickedFiles.clear();
       state.excludedFiles.clear();
       state.selectedChats.clear();
@@ -3398,8 +3776,11 @@
     const list = getBatchSourceList();
     const totalEl = document.getElementById("batchPopTotal");
     const previewEl = document.getElementById("batchPreviewText");
+    const goldWrap = document.getElementById("batchGoldWrap");
+    const goldCb = document.getElementById("batchIncludeSharedCb");
     const noun = state.tab === "months" ? "个月份" : state.tab === "friends" ? "位好友" : "个群聊";
     if (totalEl) totalEl.textContent = `当前列表共 ${list.length} ${noun}`;
+    if (goldWrap) goldWrap.classList.toggle("hidden", state.tab === "months");
 
     const topBtn = document.querySelector('#batchDirSeg .batch-dir-btn[data-dir="top"]');
     const botBtn = document.querySelector('#batchDirSeg .batch-dir-btn[data-dir="bottom"]');
@@ -3427,7 +3808,10 @@
       let sumB = 0;
       let uniqB = 0;
       slice.forEach((c) => { sumB += c.bytes || 0; uniqB += c.unique_bytes || 0; });
-      previewEl.textContent = `将选中${dirLabel} ${slice.length} ${noun} · 合计 ${fmtBytes(sumB)}（独享可释放 ${fmtBytes(uniqB)}）`;
+      const wantGold = Boolean(goldCb?.checked);
+      previewEl.textContent = wantGold
+        ? `将选中${dirLabel} ${slice.length} ${noun} · ✦ 金色含跨会话共用合计 ${fmtBytes(sumB)}`
+        : `将选中${dirLabel} ${slice.length} ${noun} · 合计 ${fmtBytes(sumB)}（独享可释放 ${fmtBytes(uniqB)}）`;
     }
   }
 
@@ -3451,6 +3835,7 @@
   });
 
   document.getElementById("batchCountInput").addEventListener("input", updateBatchPreview);
+  document.getElementById("batchIncludeSharedCb")?.addEventListener("change", updateBatchPreview);
   document.querySelectorAll(".batch-preset-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       const list = getBatchSourceList();
@@ -3478,8 +3863,9 @@
       pruneRedundantManualPicks();
       renderMonthsTree();
     } else {
+      const wantGold = Boolean(document.getElementById("batchIncludeSharedCb")?.checked);
       slice.forEach((c) => {
-        setChatDeleteScope(c, null, effFolders);
+        setChatDeleteScope(c, null, effFolders, wantGold);
       });
       pruneRedundantManualPicks();
       if (slice[0]) {
@@ -3495,7 +3881,10 @@
     updateSelectionDock();
     renderInspectorActions();
     document.getElementById("batchSelectPopover").classList.add("hidden");
-    showToast(`已将${batchDir === "bottom" ? "末尾" : "前"} ${slice.length} 项加入清理计划`);
+    const wantGoldToast = state.tab !== "months" && Boolean(document.getElementById("batchIncludeSharedCb")?.checked);
+    showToast(wantGoldToast
+      ? `✦ 已将${batchDir === "bottom" ? "末尾" : "前"} ${slice.length} 项以金色模式（含跨会话共用）加入清理`
+      : `已将${batchDir === "bottom" ? "末尾" : "前"} ${slice.length} 项加入清理计划`);
   });
 
   document.getElementById("batchCancelDelBtn").addEventListener("click", () => {
@@ -3933,6 +4322,7 @@
     try {
       const res = await apiPost("/api/switch-account", { ntqq: ntqqPath, async: true });
       state.planItems.clear();
+      state.planImpact = null;
       state.pickedFiles.clear();
       state.excludedFiles.clear();
       state.selectedChats.clear();

@@ -1362,7 +1362,7 @@ class MediaState:
         self.ensure_chat_index()
         if not self.chat_ready or kind not in ("group", "friend") or not chat_id:
             return []
-        acc = defaultdict(lambda: {"bytes": 0, "unique_bytes": 0, "files": 0})
+        acc = defaultdict(lambda: {"bytes": 0, "unique_bytes": 0, "files": 0, "shared_md5s": 0})
         with self.lock:
             hashes = self.chat_md5s.get((kind, chat_id), set())
             for h in hashes:
@@ -1370,6 +1370,7 @@ class MediaState:
                 if not entries:
                     continue
                 is_unique = len(self.md5_chats.get(h, ())) == 1
+                hash_months: set[str] = set()
                 for e in entries:
                     mk = e["month"] or "未分月"
                     slot = acc[mk]
@@ -1377,6 +1378,10 @@ class MediaState:
                     slot["files"] += 1
                     if is_unique:
                         slot["unique_bytes"] += e["bytes"]
+                    else:
+                        hash_months.add(mk)
+                for mk in hash_months:
+                    acc[mk]["shared_md5s"] += 1
         rows = [
             {
                 "month": mk,
@@ -1385,6 +1390,7 @@ class MediaState:
                 "bytes": st["bytes"],
                 "unique_bytes": st["unique_bytes"],
                 "files": st["files"],
+                "shared_md5s": st["shared_md5s"],
             }
             for mk, st in acc.items()
         ]
@@ -1879,25 +1885,14 @@ class MediaState:
             "dryrun_output": p2.stdout.strip(),
         }
 
-    def generate_unified_plan(self, items: list[dict], exclude_rels: list[str] | None = None) -> dict:
-        if check_qq_running():
-            raise ValueError("检测到 QQ 正在运行，生成安全清理计划前请先退出 QQ。")
-        if not items:
-            raise ValueError("清理计划为空，请先添加至少一项。")
+    @staticmethod
+    def _unified_plan_needs_chat(items: list[dict]) -> bool:
+        return any(it.get("type") in ("chat", "orphans", "month_chat") for it in items)
 
-        self.ensure_disk_index()
-        needs_chat = any(
-            it.get("type") in ("chat", "orphans", "month_chat")
-            for it in items
-        )
-        has_legacy_rule = any(it.get("type") == "legacy_unmatched" for it in items)
-        if needs_chat:
-            self.ensure_chat_index()
-            if not self.chat_ready:
-                raise ValueError("计划包含会话或孤儿项，请先解锁数据库快照。")
-        elif has_legacy_rule and self.get_snapshot_info()["has_snapshot"]:
-            self.ensure_chat_index()
-
+    def _resolve_unified_candidates(
+        self, items: list[dict], exclude_rels: list[str] | None
+    ) -> tuple[list[dict], set[tuple[str, str]], dict[str, int | bool]]:
+        """Resolve the selection against the current indexes while the caller holds self.lock."""
         global_excluded: set[str] = {str(r) for r in (exclude_rels or []) if r}
         all_selected_chats: set[tuple[str, str]] = set()
         for it in items:
@@ -1913,71 +1908,113 @@ class MediaState:
 
         seen_rel: set[str] = set()
         protected_set: set[str] = set()
+        forced_shared_md5s: set[str] = set()
+        forced_shared_files = 0
+        forced_shared_bytes = 0
         excluded_hits: set[str] = set()
         manual_shared_count = 0
         candidates: list[dict] = []
         has_orphans = False
-        skipped_info: list[str] = []
 
-        with self.lock:
-            by_rel: dict[str, dict] | None = None
-            if any(it.get("type") == "files" for it in items):
-                by_rel = {e["rel"]: e for e in self.all_files}
+        by_rel: dict[str, dict] | None = None
+        if any(it.get("type") == "files" for it in items):
+            by_rel = {e["rel"]: e for e in self.all_files}
 
-            for it in items:
-                rtype = it.get("type")
-                item_excluded = global_excluded | {str(r) for r in (it.get("exclude_rels") or []) if r}
+        for it in items:
+            rtype = it.get("type")
+            item_excluded = global_excluded | {str(r) for r in (it.get("exclude_rels") or []) if r}
 
-                if rtype == "files":
-                    assert by_rel is not None
-                    for rel_raw in it.get("rels") or []:
-                        rel = str(rel_raw)
-                        e = by_rel.get(rel)
-                        if not e or rel in seen_rel:
-                            continue
-                        if self.chat_ready and e["md5"] and len(self.md5_chats.get(e["md5"], ())) > 1:
-                            manual_shared_count += 1
-                        seen_rel.add(rel)
-                        candidates.append(e)
-                    continue
-
-                folders = {f for f in (it.get("folders") or ALL_FOLDERS) if f in ALL_FOLDERS}
-                if not folders:
-                    continue
-                variant = str(it.get("variant") or "all")
-                months = {str(m) for m in (it.get("months") or []) if m and m != "All"}
-
-                if rtype == "chat":
-                    ck, cid = str(it.get("kind", "")), str(it.get("id", ""))
-                    if ck not in ("group", "friend") or not cid:
+            if rtype == "files":
+                assert by_rel is not None
+                for rel_raw in it.get("rels") or []:
+                    rel = str(rel_raw)
+                    e = by_rel.get(rel)
+                    if not e or rel in seen_rel:
                         continue
-                    hashes = self.chat_md5s.get((ck, cid), set())
-                    for h in hashes:
-                        refs = self.md5_chats.get(h, set())
-                        entries = [
-                            e for e in self.by_md5.get(h, ())
-                            if e["folder"] in folders
-                            and (not months or (e["month"] or "未分月") in months)
-                            and match_variant(e["variant"], variant)
-                        ]
-                        if not entries:
-                            continue
-                        if not (refs <= all_selected_chats):
-                            protected_set.add(h)
-                            continue
-                        for e in entries:
-                            if e["rel"] in item_excluded:
-                                excluded_hits.add(e["rel"])
-                                continue
-                            if e["rel"] not in seen_rel:
-                                seen_rel.add(e["rel"])
-                                candidates.append(e)
+                    if self.chat_ready and e["md5"] and len(self.md5_chats.get(e["md5"], ())) > 1:
+                        manual_shared_count += 1
+                    seen_rel.add(rel)
+                    candidates.append(e)
+                continue
 
-                elif rtype == "month":
+            folders = {f for f in (it.get("folders") or ALL_FOLDERS) if f in ALL_FOLDERS}
+            if not folders:
+                continue
+            variant = str(it.get("variant") or "all")
+            months = {str(m) for m in (it.get("months") or []) if m and m != "All"}
+
+            ck, cid = str(it.get("kind", "")), str(it.get("id", ""))
+            if rtype == "chat" or (rtype == "month_chat" and ck in ("group", "friend")):
+                if ck not in ("group", "friend") or not cid:
+                    continue
+                if rtype == "month_chat":
                     m_target = str(it.get("month") or "")
                     if not m_target:
                         continue
-                    for e in self.all_files:
+                    months = {m_target}
+                include_shared = bool(it.get("include_shared", False))
+                hashes = self.chat_md5s.get((ck, cid), set())
+                for h in hashes:
+                    refs = self.md5_chats.get(h, set())
+                    entries = [
+                        e for e in self.by_md5.get(h, ())
+                        if e["folder"] in folders
+                        and (not months or (e["month"] or "未分月") in months)
+                        and match_variant(e["variant"], variant)
+                    ]
+                    if not entries:
+                        continue
+                    cross_chat_shared = not (refs <= all_selected_chats)
+                    if cross_chat_shared and not include_shared:
+                        protected_set.add(h)
+                        continue
+                    for e in entries:
+                        if e["rel"] in item_excluded:
+                            excluded_hits.add(e["rel"])
+                            continue
+                        if e["rel"] not in seen_rel:
+                            seen_rel.add(e["rel"])
+                            candidates.append(e)
+                            if cross_chat_shared:
+                                forced_shared_md5s.add(h)
+                                forced_shared_files += 1
+                                forced_shared_bytes += e["bytes"]
+
+            elif rtype == "month":
+                m_target = str(it.get("month") or "")
+                if not m_target:
+                    continue
+                for e in self.all_files:
+                    if (e["month"] or "未分月") != m_target:
+                        continue
+                    if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                        continue
+                    if e["rel"] in item_excluded:
+                        excluded_hits.add(e["rel"])
+                        continue
+                    if e["rel"] not in seen_rel:
+                        seen_rel.add(e["rel"])
+                        candidates.append(e)
+
+            elif rtype == "month_chat":
+                m_target = str(it.get("month") or "")
+                if not m_target:
+                    continue
+                if ck == "orphan":
+                    has_orphans = True
+                    for e in self.orphan_files:
+                        if (e["month"] or "未分月") != m_target:
+                            continue
+                        if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                            continue
+                        if e["rel"] in item_excluded:
+                            excluded_hits.add(e["rel"])
+                            continue
+                        if e["rel"] not in seen_rel:
+                            seen_rel.add(e["rel"])
+                            candidates.append(e)
+                elif ck == "legacy_unmatched":
+                    for e in self.legacy_unmatched_files:
                         if (e["month"] or "未分月") != m_target:
                             continue
                         if e["folder"] not in folders or not match_variant(e["variant"], variant):
@@ -1989,90 +2026,128 @@ class MediaState:
                             seen_rel.add(e["rel"])
                             candidates.append(e)
 
-                elif rtype == "month_chat":
-                    m_target = str(it.get("month") or "")
-                    ck, cid = str(it.get("kind", "")), str(it.get("id", ""))
-                    if not m_target:
+            elif rtype == "orphans":
+                has_orphans = True
+                for e in self.orphan_files:
+                    if e["folder"] not in folders or not match_variant(e["variant"], variant):
                         continue
-                    if ck == "orphan":
-                        has_orphans = True
-                        for e in self.orphan_files:
-                            if (e["month"] or "未分月") != m_target:
-                                continue
-                            if e["folder"] not in folders or not match_variant(e["variant"], variant):
-                                continue
-                            if e["rel"] in item_excluded:
-                                excluded_hits.add(e["rel"])
-                                continue
-                            if e["rel"] not in seen_rel:
-                                seen_rel.add(e["rel"])
-                                candidates.append(e)
-                    elif ck == "legacy_unmatched":
-                        for e in self.legacy_unmatched_files:
-                            if (e["month"] or "未分月") != m_target:
-                                continue
-                            if e["folder"] not in folders or not match_variant(e["variant"], variant):
-                                continue
-                            if e["rel"] in item_excluded:
-                                excluded_hits.add(e["rel"])
-                                continue
-                            if e["rel"] not in seen_rel:
-                                seen_rel.add(e["rel"])
-                                candidates.append(e)
-                    elif ck in ("group", "friend") and cid:
-                        hashes = self.chat_md5s.get((ck, cid), set())
-                        for h in hashes:
-                            refs = self.md5_chats.get(h, set())
-                            entries = [
-                                e for e in self.by_md5.get(h, ())
-                                if (e["month"] or "未分月") == m_target
-                                and e["folder"] in folders
-                                and match_variant(e["variant"], variant)
-                            ]
-                            if not entries:
-                                continue
-                            if not (refs <= all_selected_chats):
-                                protected_set.add(h)
-                                continue
-                            for e in entries:
-                                if e["rel"] in item_excluded:
-                                    excluded_hits.add(e["rel"])
-                                    continue
-                                if e["rel"] not in seen_rel:
-                                    seen_rel.add(e["rel"])
-                                    candidates.append(e)
+                    if months and (e["month"] or "未分月") not in months:
+                        continue
+                    if e["rel"] in item_excluded:
+                        excluded_hits.add(e["rel"])
+                        continue
+                    if e["rel"] not in seen_rel:
+                        seen_rel.add(e["rel"])
+                        candidates.append(e)
 
-                elif rtype == "orphans":
-                    has_orphans = True
-                    for e in self.orphan_files:
-                        if e["folder"] not in folders or not match_variant(e["variant"], variant):
-                            continue
-                        if months and (e["month"] or "未分月") not in months:
-                            continue
-                        if e["rel"] in item_excluded:
-                            excluded_hits.add(e["rel"])
-                            continue
-                        if e["rel"] not in seen_rel:
-                            seen_rel.add(e["rel"])
-                            candidates.append(e)
+            elif rtype == "legacy_unmatched":
+                want_bucket = str(it.get("bucket") or "all")
+                for e in self.legacy_unmatched_files:
+                    if want_bucket and want_bucket != "all" and e.get("legacy_bucket") != want_bucket:
+                        continue
+                    if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                        continue
+                    if months and (e["month"] or "未分月") not in months:
+                        continue
+                    if e["rel"] in item_excluded:
+                        excluded_hits.add(e["rel"])
+                        continue
+                    if e["rel"] not in seen_rel:
+                        seen_rel.add(e["rel"])
+                        candidates.append(e)
 
-                elif rtype == "legacy_unmatched":
-                    want_bucket = str(it.get("bucket") or "all")
-                    for e in self.legacy_unmatched_files:
-                        if want_bucket and want_bucket != "all" and e.get("legacy_bucket") != want_bucket:
-                            continue
-                        if e["folder"] not in folders or not match_variant(e["variant"], variant):
-                            continue
-                        if months and (e["month"] or "未分月") not in months:
-                            continue
-                        if e["rel"] in item_excluded:
-                            excluded_hits.add(e["rel"])
-                            continue
-                        if e["rel"] not in seen_rel:
-                            seen_rel.add(e["rel"])
-                            candidates.append(e)
+        return candidates, all_selected_chats, {
+            "protected_shared_md5s": len(protected_set - forced_shared_md5s),
+            "forced_shared_md5s": len(forced_shared_md5s),
+            "forced_shared_files": forced_shared_files,
+            "forced_shared_bytes": forced_shared_bytes,
+            "excluded_count": len(excluded_hits),
+            "manual_shared_count": manual_shared_count,
+            "has_orphans": has_orphans,
+        }
 
-            if has_orphans:
+    def compute_plan_impact(
+        self,
+        items: list[dict],
+        exclude_rels: list[str] | None = None,
+        sidebar_folders: set[str] | None = None,
+    ) -> dict:
+        """Summarize the plan using only the current in-memory indexes."""
+        impact = {
+            "ok": True,
+            "total_files": 0,
+            "total_bytes": 0,
+            "unique_bytes": 0,
+            "shared_bytes": 0,
+            "forced_shared_md5s": 0,
+            "forced_shared_files": 0,
+            "forced_shared_bytes": 0,
+            "protected_shared_md5s": 0,
+            "by_chat": {},
+        }
+        if not items:
+            return impact
+
+        with self.lock:
+            if not self.chat_ready and self._unified_plan_needs_chat(items):
+                return impact
+
+            candidates, direct_chats, stats = self._resolve_unified_candidates(items, exclude_rels)
+            impact["total_files"] = len(candidates)
+            for key in ("forced_shared_md5s", "forced_shared_files", "forced_shared_bytes", "protected_shared_md5s"):
+                impact[key] = stats[key]
+            by_chat = impact["by_chat"]
+
+            for entry in candidates:
+                refs = self.md5_chats.get(entry["md5"], ()) if self.chat_ready and entry["md5"] else ()
+                size = entry["bytes"]
+                shared = len(refs) > 1
+                impact["total_bytes"] += size
+                impact["shared_bytes" if shared else "unique_bytes"] += size
+
+                if sidebar_folders and entry["folder"] not in sidebar_folders:
+                    continue
+                for kind, chat_id in refs:
+                    if kind not in ("group", "friend"):
+                        continue
+                    chat_key = f"{kind}:{chat_id}"
+                    if chat_key not in by_chat:
+                        by_chat[chat_key] = {
+                            "unique_del_bytes": 0,
+                            "shared_del_bytes": 0,
+                            "total_del_bytes": 0,
+                            "del_files": 0,
+                            "is_direct": (kind, chat_id) in direct_chats,
+                            "has_forced_shared": False,
+                        }
+                    chat = by_chat[chat_key]
+                    chat["shared_del_bytes" if shared else "unique_del_bytes"] += size
+                    chat["total_del_bytes"] += size
+                    chat["del_files"] += 1
+                    chat["has_forced_shared"] |= shared
+
+        return impact
+
+    def generate_unified_plan(self, items: list[dict], exclude_rels: list[str] | None = None) -> dict:
+        if check_qq_running():
+            raise ValueError("检测到 QQ 正在运行，生成安全清理计划前请先退出 QQ。")
+        if not items:
+            raise ValueError("清理计划为空，请先添加至少一项。")
+
+        self.ensure_disk_index()
+        needs_chat = self._unified_plan_needs_chat(items)
+        has_legacy_rule = any(it.get("type") == "legacy_unmatched" for it in items)
+        if needs_chat:
+            self.ensure_chat_index()
+            if not self.chat_ready:
+                raise ValueError("计划包含会话或孤儿项，请先解锁数据库快照。")
+        elif has_legacy_rule and self.get_snapshot_info()["has_snapshot"]:
+            self.ensure_chat_index()
+
+        skipped_info: list[str] = []
+        with self.lock:
+            candidates, _, stats = self._resolve_unified_candidates(items, exclude_rels)
+            if stats["has_orphans"]:
                 snap_file = self.work / "snapshot.json"
                 if snap_file.is_file():
                     try:
@@ -2133,16 +2208,27 @@ class MediaState:
         }
         write_atomic(self.work / "cleanup-plan.json", json.dumps(permit).encode("utf-8"))
 
-        protected_cnt = len(protected_set)
+        protected_cnt = stats["protected_shared_md5s"]
+        excluded_count = stats["excluded_count"]
+        manual_shared_count = stats["manual_shared_count"]
+        forced_shared_md5s = stats["forced_shared_md5s"]
+        forced_shared_files = stats["forced_shared_files"]
+        forced_shared_bytes = stats["forced_shared_bytes"]
         banner = f"统一清理计划预览：合并了 {len(items)} 条计划项（已自动去重）。"
         if protected_cnt > 0:
             banner += f" 已自动保护 {protected_cnt:,} 个被未选中会话共用的 MD5 文件。"
-        if excluded_hits:
-            banner += f" 已按单张微调排除保留 {len(excluded_hits):,} 个文件。"
+        if excluded_count:
+            banner += f" 已按单张微调排除保留 {excluded_count:,} 个文件。"
         if legacy_count > 0:
             banner += f" 包含 {legacy_count:,} 个老 QQ 9.x 历史媒体文件（仅清理 Image/Video/Audio，不触碰 Msg3.0.db）。"
         if manual_shared_count > 0:
             banner += f" ⚠️ 注意：你单独勾选的文件中有 {manual_shared_count} 个被多个会话共用，确认删除将一并移除。"
+        if forced_shared_files > 0:
+            banner += (
+                f" ⚠️ 本次计划包含金色强制项，将删除 {forced_shared_files:,} 个跨会话共用文件"
+                f"（{forced_shared_bytes:,} 字节，涉及 {forced_shared_md5s:,} 个 MD5）。"
+                "删除后其他引用会话中将无法加载这些媒体！"
+            )
         banner += " 绝不修改聊天文字数据库。"
         if skipped_info:
             banner += f" ⚠️ 孤儿提醒：原库有 {len(skipped_info)} 个群因坏页未导出（{', '.join(skipped_info)}），请确认不需要该群图片后再删除孤儿项。"
@@ -2153,7 +2239,10 @@ class MediaState:
             "file_count": len(rows),
             "total_bytes": total_bytes,
             "protected_shared_md5s": protected_cnt,
-            "excluded_count": len(excluded_hits),
+            "forced_shared_md5s": forced_shared_md5s,
+            "forced_shared_files": forced_shared_files,
+            "forced_shared_bytes": forced_shared_bytes,
+            "excluded_count": excluded_count,
             "skipped_groups": skipped_info,
             "banner": banner,
             "by_folder": dict(by_folder),
@@ -4225,6 +4314,26 @@ def make_handler(state: MediaState, csrf_token: str):
                     friends = [str(x) for x in body.get("friends", [])]
                     folders = [str(x) for x in body.get("folders", list(ALL_FOLDERS))]
                     res = state.generate_plan_and_dryrun(groups, friends, folders)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plan-impact":
+                try:
+                    items = body.get("items", [])
+                    exclude_rels = body.get("exclude_rels", [])
+                    folders = body.get("folders")
+                    if not isinstance(items, list):
+                        raise ValueError("items must be a list")
+                    sidebar_folders = None
+                    if isinstance(folders, list):
+                        sidebar_folders = {f for f in folders if isinstance(f, str) and f in ALL_FOLDERS}
+                    res = state.compute_plan_impact(
+                        items,
+                        exclude_rels=exclude_rels if isinstance(exclude_rels, list) else [],
+                        sidebar_folders=sidebar_folders,
+                    )
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"ok": False, "error": str(exc)})
