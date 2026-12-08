@@ -63,6 +63,7 @@ from plan_by_chat import (
     ALL_FOLDERS,
     CHAT_TABLES,
     HEX_RE,
+    RAW16_MD5_RE,
     MEDIA_STEM,
     PLAN_HEADER,
     csv_bytes,
@@ -949,6 +950,13 @@ class MediaState:
             try:
                 folder, _ = snapshot(args, fresh=False)
                 index_keys = set(self.by_md5.keys())
+                index_raw16: dict[bytes, str] = {}
+                for _h in index_keys:
+                    if len(_h) == 32:
+                        try:
+                            index_raw16[bytes.fromhex(_h)] = _h
+                        except ValueError:
+                            pass
                 md5_chats: dict[str, set[tuple[str, str]]] = defaultdict(set)
                 chat_md5s: dict[tuple[str, str], set[str]] = defaultdict(set)
                 referenced_md5s: set[str] = set()
@@ -1016,6 +1024,11 @@ class MediaState:
                                     h for m in HEX_RE.finditer(payload)
                                     if (h := m.group().decode("ascii").lower()) in index_keys
                                 }
+                                if b"\x16\x10" in payload:
+                                    for m in RAW16_MD5_RE.finditer(payload):
+                                        rh = index_raw16.get(m.group(1))
+                                        if rh is not None:
+                                            hashes.add(rh)
                                 if hashes:
                                     referenced_md5s.update(hashes)
                                     if kind in ("group", "friend") and chat_id:

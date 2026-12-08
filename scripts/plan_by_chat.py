@@ -17,7 +17,7 @@ from collections import defaultdict
 from contextlib import closing
 from pathlib import Path
 
-from qq_db import ALL_FOLDERS, HEADER, HEX_RE, friend_names, group_names, pragmas
+from qq_db import ALL_FOLDERS, HEADER, HEX_RE, RAW16_MD5_RE, friend_names, group_names, pragmas
 
 
 DATABASES = ("nt_msg", "group_info", "profile_info")
@@ -278,6 +278,13 @@ def message_refs(db, index, include_other=False):
             raise ValueError(f"Unsupported message schema in {name}.")
     if include_other and "dataline_msg_table" in tables and "40800" not in tables["dataline_msg_table"]:
         raise ValueError("Unsupported message schema in dataline_msg_table.")
+    raw16_index = {}
+    for h in index:
+        if len(h) == 32:
+            try:
+                raw16_index[bytes.fromhex(h)] = h
+            except ValueError:
+                pass
     for name, columns in tables.items():
         if name in CHAT_TABLES:
             kind, id_column = CHAT_TABLES[name]
@@ -287,9 +294,17 @@ def message_refs(db, index, include_other=False):
         else:
             continue
         for chat_id, payload in db.execute(f'SELECT {id_sql}, CAST("40800" AS BLOB) FROM {ident(name)}'):
-            hashes = {h for m in HEX_RE.finditer(payload or b"")
+            if not payload:
+                continue
+            hashes = {h for m in HEX_RE.finditer(payload)
                       if (h := m.group().decode("ascii").lower()) in index}
-            yield (kind, chat_id), hashes
+            if b"\x16\x10" in payload:
+                for m in RAW16_MD5_RE.finditer(payload):
+                    h = raw16_index.get(m.group(1))
+                    if h is not None:
+                        hashes.add(h)
+            if hashes:
+                yield (kind, chat_id), hashes
 
 
 def usage(args):

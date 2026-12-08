@@ -21,6 +21,9 @@ import subprocess
 HEADER = 1024
 ALL_FOLDERS = ('Pic', 'Video', 'Emoji', 'Ptt', 'File')
 HEX_RE = re.compile(rb'(?<![0-9A-Fa-f])[0-9A-Fa-f]{32}(?![0-9A-Fa-f])')
+# Migrated QQ 9.x media messages store MD5 inside protobuf 40800 as raw 16-byte
+# binary fields: field 45406 (f2 95 16 10) and field 45424 (82 97 16 10).
+RAW16_MD5_RE = re.compile(rb'(?:\xf2\x95\x16|\x82\x97\x16)\x10(.{16})', re.DOTALL)
 PRAGMAS = ("PRAGMA cipher_page_size=4096; PRAGMA key='{key}'; "
            "PRAGMA kdf_iter={kdf}; PRAGMA cipher_hmac_algorithm={hmac}; "
            "PRAGMA cipher_kdf_algorithm=PBKDF2_HMAC_SHA512; ")
