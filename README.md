@@ -34,18 +34,21 @@
 
 ## 一键安装与启动（Windows）
 ### 如果你懒得看，可以直接把GitHub链接甩给你的agent，我相信它会安排的
-### 环境要求
-- Windows 10 / 11
-- Python 3.9+（推荐 Python 3.12，安装时勾选 *Add python.exe to PATH*）
 
-### 方式一：双击一键启动（最简单）
-1. 下载或克隆本仓库到本地普通路径（如 `D:\tools\qq-nt-chat-media-cleanup`，避免放在含中文或 `ADMINI~1` 短路径的 `%TEMP%` 目录）。
-2. 直接双击 **`start_web.bat`**：
+### 方式一：便携版单文件 EXE（最省事，免装 Python，双击即用）
+1. 前往本仓库 [Releases 页面](https://github.com/ICT-Pr1nce/qqnt-media-studio/releases/latest) 下载 **`QQNT-Media-Studio.exe`**（单文件约 17 MB，无需安装 Python）。
+2. 将它放到任意普通目录（例如 `D:\QQMediaStudio\QQNT-Media-Studio.exe`，避免放在 `%TEMP%` 等短路径下），**直接双击运行**：
+   - 自动扫描并定位本机 `Tencent Files\<QQ号>\nt_qq` 目录（多账号时会提示输入序号选择，配置保存在同目录 `local.config.json` 中）；
+   - 自动打开浏览器进入 `http://127.0.0.1:8765`；
+   - 默认立即可用 **「按月浏览」** 查看和清理本地全部图片/动图/视频/语音；首次在界面点击 **「解锁按群 / 好友分析」** 时，会自动从 MSYS2 下载 `sqlcipher.exe` 到同目录 `sqlcipher\` 下。
+
+### 方式二：源码双击一键启动（需 Python 3.9+）
+1. 下载或克隆本仓库到本地普通路径（如 `D:\tools\qqnt-media-studio`）。
+2. 确保已安装 Python 3.9+（推荐 Python 3.12，勾选 *Add python.exe to PATH*），直接双击 **`start_web.bat`**：
    - 首次运行会自动创建 `.venv` 虚拟环境、安装 `Pillow` 与 `pysilk-mod`，并自动从 MSYS2 下载 `sqlcipher.exe`；
-   - 自动探测本机 `Tencent Files\<你的QQ号>\nt_qq` 目录（也可手动输入，配置保存在已被 `.gitignore` 忽略的 `local.config.json` 中）；
-   - 自动打开浏览器访问 `http://127.0.0.1:8765`。
+   - 自动探测本机 `nt_qq` 目录并打开浏览器 `http://127.0.0.1:8765`。
 
-### 方式二：PowerShell 命令行
+### 方式三：PowerShell 命令行 / 自行打包 EXE
 ```powershell
 # 1. 一键安装虚拟环境、Python 依赖与 SQLCipher CLI（国内网络可加 -Mirror 使用清华镜像）
 .\setup.ps1 -Mirror
@@ -55,6 +58,9 @@
 
 # 如需显式指定 QQ 数据目录和工作目录：
 .\run_local.ps1 -Action Web -Ntqq "D:\Tencent Files\<你的QQ号>\nt_qq" -Work "D:\qq-work"
+
+# 如需自行重新打包单文件便携版 dist\QQNT-Media-Studio.exe：
+.\build_exe.ps1 -Mirror
 ```
 
 ### 解锁「按群 / 好友」对齐分析
@@ -108,6 +114,7 @@
 
 ```text
 setup.ps1                # 一键安装 .venv 依赖与 SQLCipher CLI
+build_exe.ps1            # 打包单文件便携版 dist\QQNT-Media-Studio.exe
 start_web.bat            # Windows 双击一键启动入口
 run_local.ps1            # PowerShell 统一启动与 CLI 脚本
 requirements.txt         # Python 依赖清单（Pillow, pysilk-mod）

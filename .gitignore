@@ -1,7 +1,11 @@
 __pycache__/
 *.pyc
 .venv/
+.build-venv/
 venv/
+build/
+dist/
+*.spec
 sqlcipher/
 work/
 local.config.json

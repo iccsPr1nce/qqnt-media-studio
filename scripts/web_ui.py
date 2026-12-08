@@ -42,10 +42,23 @@ except Exception:
 
 FFMPEG_BIN = shutil.which("ffmpeg")
 
-SCRIPT_DIR = Path(__file__).resolve().parent
+IS_FROZEN = getattr(sys, "frozen", False)
+if IS_FROZEN:
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+    APP_DIR = Path(sys.executable).resolve().parent
+    SCRIPT_DIR = BUNDLE_DIR
+    WEB_DIR = BUNDLE_DIR / "web"
+else:
+    SCRIPT_DIR = Path(__file__).resolve().parent
+    BUNDLE_DIR = SCRIPT_DIR.parent
+    APP_DIR = SCRIPT_DIR.parent
+    WEB_DIR = SCRIPT_DIR.parent / "web"
+
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+import fetch_sqlcipher
+import plan_by_chat
 from plan_by_chat import (
     ALL_FOLDERS,
     CHAT_TABLES,
@@ -63,7 +76,19 @@ from plan_by_chat import (
 )
 from qq_db import friend_names, group_names
 
-WEB_DIR = SCRIPT_DIR.parent / "web"
+
+def _plan_cmd_prefix() -> list[str]:
+    if IS_FROZEN:
+        return [sys.executable, "--internal-plan"]
+    return [sys.executable, "-B", "-X", "utf8", str(SCRIPT_DIR / "plan_by_chat.py")]
+
+
+def _fetch_sqlcipher_cmd(dest: Path) -> list[str]:
+    if IS_FROZEN:
+        return [sys.executable, "--internal-fetch-sqlcipher", "--dest", str(dest)]
+    return [sys.executable, "-B", "-X", "utf8", str(SCRIPT_DIR / "fetch_sqlcipher.py"), "--dest", str(dest)]
+
+
 MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
 VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
@@ -1164,23 +1189,47 @@ class MediaState:
             }
 
         def worker():
-            cmd = [
-                sys.executable,
-                "-B",
-                "-X",
-                "utf8",
-                str(SCRIPT_DIR / "plan_by_chat.py"),
-                "--ntqq",
-                str(self.ntqq),
-                "--work",
-                str(self.work),
-                "--sqlcipher",
-                str(self.sqlcipher),
-                "analyze",
-                "--hmac",
-                hmac,
-            ]
             try:
+                if not self.sqlcipher.is_file():
+                    dest_dir = self.sqlcipher.parent.parent if self.sqlcipher.parent.name.lower() == "bin" else self.sqlcipher.parent
+                    with self.lock:
+                        self.analyze_job["logs"].append(f"首次使用按群/好友分析：正在从 MSYS2 自动下载 SQLCipher CLI 到 {dest_dir} ...")
+                    fproc = subprocess.Popen(
+                        _fetch_sqlcipher_cmd(dest_dir),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                    )
+                    assert fproc.stdout is not None
+                    for line in fproc.stdout:
+                        clean = line.rstrip("\r\n")
+                        if clean:
+                            with self.lock:
+                                self.analyze_job["logs"].append(f"[sqlcipher] {clean}")
+                    frc = fproc.wait()
+                    if frc != 0 or not self.sqlcipher.is_file():
+                        with self.lock:
+                            self.analyze_job["running"] = False
+                            self.analyze_job["status"] = "failed"
+                            self.analyze_job["error"] = "自动下载 SQLCipher CLI 失败（如网络受限请设置 HTTPS_PROXY 后重试）。"
+                            self.analyze_job["finished_at"] = time.time()
+                        return
+                    with self.lock:
+                        self.analyze_job["logs"].append("SQLCipher CLI 已就绪，开始只读解密导出...")
+
+                cmd = _plan_cmd_prefix() + [
+                    "--ntqq",
+                    str(self.ntqq),
+                    "--work",
+                    str(self.work),
+                    "--sqlcipher",
+                    str(self.sqlcipher),
+                    "analyze",
+                    "--hmac",
+                    hmac,
+                ]
                 proc = subprocess.Popen(
                     cmd,
                     stdin=subprocess.PIPE,
@@ -1235,12 +1284,7 @@ class MediaState:
         if not groups and not friends:
             raise ValueError("请至少选择一个群聊或好友。")
 
-        base_cmd = [
-            sys.executable,
-            "-B",
-            "-X",
-            "utf8",
-            str(SCRIPT_DIR / "plan_by_chat.py"),
+        base_cmd = _plan_cmd_prefix() + [
             "--ntqq",
             str(self.ntqq),
             "--work",
@@ -1805,12 +1849,7 @@ class MediaState:
                 "output": f"Deleted {deleted_files} files.",
             }
 
-        cmd = [
-            sys.executable,
-            "-B",
-            "-X",
-            "utf8",
-            str(SCRIPT_DIR / "plan_by_chat.py"),
+        cmd = _plan_cmd_prefix() + [
             "--ntqq",
             str(self.ntqq),
             "--work",
@@ -2606,11 +2645,97 @@ def make_handler(state: MediaState, csrf_token: str):
     return Handler
 
 
+def _discover_ntqq_dirs() -> list[Path]:
+    found: list[Path] = []
+    seen: set[str] = set()
+    roots: list[Path] = []
+    home = Path.home()
+    roots.append(home / "Documents" / "Tencent Files")
+    for drive in ("C", "D", "E", "F"):
+        roots.append(Path(f"{drive}:\\Tencent Files"))
+        roots.append(Path(f"{drive}:\\QQ\\Tencent Files"))
+    for r in roots:
+        if not r.is_dir():
+            continue
+        try:
+            for child in sorted(r.iterdir()):
+                if not child.is_dir():
+                    continue
+                nt = child / "nt_qq"
+                if (nt / "nt_data").is_dir():
+                    key = str(nt.resolve()).lower()
+                    if key not in seen:
+                        seen.add(key)
+                        found.append(nt.resolve())
+        except OSError:
+            continue
+    return found
+
+
+def _resolve_runtime_paths(args) -> tuple[Path, Path, Path]:
+    cfg_path = APP_DIR / "local.config.json"
+    cfg: dict = {}
+    if cfg_path.is_file():
+        try:
+            cfg = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        except Exception:
+            cfg = {}
+
+    work: Path = args.work or (Path(cfg["work"]) if cfg.get("work") else APP_DIR / "work")
+    sqlcipher: Path = args.sqlcipher or (APP_DIR / "sqlcipher" / "bin" / "sqlcipher.exe")
+    ntqq: Path | None = args.ntqq
+    if ntqq is None and cfg.get("ntqq") and Path(cfg["ntqq"]).is_dir():
+        ntqq = Path(cfg["ntqq"])
+
+    if ntqq is None:
+        cands = _discover_ntqq_dirs()
+        if len(cands) == 1:
+            ntqq = cands[0]
+            print(f"已自动定位 QQNT 数据目录: {ntqq}", flush=True)
+        elif len(cands) > 1:
+            print("检测到多个本机 QQNT 数据目录，请输入序号选择：", flush=True)
+            for idx, p in enumerate(cands, 1):
+                print(f"  [{idx}] {p}", flush=True)
+            raw = input("输入序号（默认 1）: ").strip()
+            pick = int(raw) if raw.isdigit() and 1 <= int(raw) <= len(cands) else 1
+            ntqq = cands[pick - 1]
+        else:
+            print("未自动扫描到 QQNT 数据目录（nt_qq）。", flush=True)
+            print(r"请将你的 nt_qq 文件夹拖入窗口或粘贴路径（例如 D:\Tencent Files\<QQ号>\nt_qq）：", flush=True)
+            raw = input("nt_qq 路径: ").strip().strip('"').strip("'")
+            if not raw:
+                raise SystemExit("未输入 QQNT 数据目录，已退出。")
+            ntqq = Path(raw)
+
+        if not (ntqq / "nt_data").is_dir():
+            raise SystemExit(f"目录无效（未找到 nt_data 子目录）: {ntqq}")
+        try:
+            cfg_path.write_text(
+                json.dumps({"ntqq": str(ntqq.resolve()), "work": str(work.resolve())}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+
+    if not (ntqq / "nt_data").is_dir():
+        raise SystemExit(f"目录无效（未找到 nt_data 子目录）: {ntqq}")
+    return ntqq.resolve(), work.resolve(), sqlcipher.resolve()
+
+
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] == "--internal-plan":
+        sys.argv = ["plan_by_chat.py"] + sys.argv[2:]
+        plan_by_chat.main()
+        return
+    if len(sys.argv) >= 2 and sys.argv[1] == "--internal-fetch-sqlcipher":
+        sys.argv = ["fetch_sqlcipher.py"] + sys.argv[2:]
+        fetch_sqlcipher.main()
+        return
+
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--ntqq", type=Path, required=True)
-    parser.add_argument("--work", type=Path, required=True)
-    parser.add_argument("--sqlcipher", type=Path, required=True)
+    parser.add_argument("--ntqq", type=Path, default=None)
+    parser.add_argument("--work", type=Path, default=None)
+    parser.add_argument("--sqlcipher", type=Path, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--no-browser", action="store_true")
@@ -2619,21 +2744,33 @@ def main():
     if args.host not in ("127.0.0.1", "localhost"):
         raise SystemExit("For safety, web_ui only binds to 127.0.0.1.")
 
-    state = MediaState(args.ntqq, args.work, args.sqlcipher)
+    ntqq, work, sqlcipher = _resolve_runtime_paths(args)
+    state = MediaState(ntqq, work, sqlcipher)
     csrf_token = secrets.token_urlsafe(24)
-    server = _ThreadedHTTPServer((args.host, args.port), make_handler(state, csrf_token))
+    handler_cls = make_handler(state, csrf_token)
+
+    server = None
+    for candidate_port in (list(range(args.port, args.port + 20)) if args.port > 0 else [0]) + [0]:
+        try:
+            server = _ThreadedHTTPServer((args.host, candidate_port), handler_cls)
+            break
+        except OSError:
+            continue
+    if server is None:
+        raise SystemExit("无法绑定本地监听端口。")
+
     actual_port = server.server_address[1]
     url = f"http://{args.host}:{actual_port}/"
     print(f"QQNT Media Studio listening on {url}", flush=True)
     print(f"NTQQ data : {state.ntqq}", flush=True)
     print(f"Work dir  : {state.work}", flush=True)
-    print("Press Ctrl+C to stop.", flush=True)
+    print("Press Ctrl+C to stop (or close this window).", flush=True)
 
     # Warm disk + chat index in background with live progress reporting
     state.start_warmup_async()
 
     if not args.no_browser:
-        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+        threading.Timer(0.6, lambda: webbrowser.open(url)).start()
 
     try:
         server.serve_forever()
@@ -2644,4 +2781,21 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as exc:
+        if IS_FROZEN and exc.code not in (0, None):
+            print(exc, flush=True)
+            try:
+                input("\n按回车键退出...")
+            except Exception:
+                pass
+        raise
+    except Exception as exc:
+        if IS_FROZEN:
+            print(f"\n启动失败: {exc}", flush=True)
+            try:
+                input("\n按回车键退出...")
+            except Exception:
+                pass
+        raise
