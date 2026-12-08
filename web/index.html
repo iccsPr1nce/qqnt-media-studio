@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>QQNT Media Studio</title>
+  <link rel="stylesheet" href="/assets/style.css" />
+  <script>
+    window.__CSRF__ = "__CSRF_TOKEN__";
+    (function () {
+      const saved = localStorage.getItem("qqnt-studio-theme");
+      if (saved === "dark" || (!saved && window.matchMedia("(prefers-color-scheme: dark)").matches)) {
+        document.documentElement.setAttribute("data-theme", "dark");
+      }
+    })();
+  </script>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Utility Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="3" width="7" height="7" rx="1.5"/>
+            <rect x="14" y="14" width="7" height="7" rx="1.5"/>
+            <rect x="3" y="14" width="7" height="7" rx="1.5"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <span class="brand-title">QQNT Media Studio</span>
+          <span class="brand-path" id="ntqqPathLabel">加载路径中...</span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <div class="status-pill" id="qqStatusPill" title="实时检测 QQ.exe 进程状态">
+          <span class="dot"></span>
+          <span id="qqStatusText">检测 QQ 状态...</span>
+        </div>
+
+        <button class="btn btn-subtle" id="openAnalyzeBtn">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
+            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
+          </svg>
+          <span id="snapshotBtnLabel">解锁按群/好友分析</span>
+        </button>
+
+        <button class="btn btn-icon" id="settingsBtn" title="媒体预览与播放设置">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="3"/>
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+          </svg>
+        </button>
+
+        <button class="btn btn-icon" id="refreshBtn" title="重新扫描磁盘与快照">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>
+            <path d="M3 3v5h5"/>
+            <path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>
+            <path d="M16 16h5v5"/>
+          </svg>
+        </button>
+
+        <button class="btn btn-icon" id="themeToggleBtn" title="切换浅色 / 深色主题">
+          <svg id="themeIconSun" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+          </svg>
+          <svg id="themeIconMoon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="display:none">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <!-- Overview Storage Strip -->
+    <section class="overview-strip">
+      <div class="overview-main">
+        <div class="overview-headline">
+          <div>
+            <span class="eyebrow">NT_DATA 本地媒体总览</span>
+            <div class="metric-row">
+              <span class="metric-big" id="totalBytesLabel">--</span>
+              <span class="metric-sub" id="totalFilesLabel">正在索引...</span>
+            </div>
+          </div>
+          <div class="kpi-cluster">
+            <div class="kpi-item">
+              <span class="kpi-label">原图 Ori</span>
+              <span class="kpi-val" id="kpiOri">--</span>
+            </div>
+            <div class="kpi-item">
+              <span class="kpi-label">缩略图 Thumb</span>
+              <span class="kpi-val" id="kpiThumb">--</span>
+            </div>
+            <div class="kpi-item">
+              <span class="kpi-label">已对齐会话</span>
+              <span class="kpi-val" id="kpiChats">未解锁</span>
+            </div>
+            <div class="kpi-item">
+              <span class="kpi-label">孤儿未引用</span>
+              <span class="kpi-val" id="kpiOrphans">--</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="index-progress-box hidden" id="indexProgressBox" aria-live="polite">
+          <div class="index-progress-head">
+            <span class="index-progress-stage" id="indexProgressStage">准备建立本地索引...</span>
+            <span class="index-progress-pct" id="indexProgressPct">0%</span>
+          </div>
+          <div class="index-progress-track">
+            <div class="index-progress-fill" id="indexProgressFill" style="width:0%"></div>
+          </div>
+          <div class="index-progress-detail" id="indexProgressDetail">正在读取目录与聊天数据库引用...</div>
+        </div>
+
+        <div class="storage-bar" id="storageBar" aria-label="存储占比条"></div>
+
+        <div class="legend-row" id="categoryLegend"></div>
+      </div>
+    </section>
+
+    <!-- Main Split Workspace -->
+    <main class="workspace">
+      <!-- Left Pane: Ranked Chats / Months -->
+      <aside class="sidebar">
+        <div class="segmented" role="tablist">
+          <button class="seg-btn active" data-tab="groups" role="tab">群聊</button>
+          <button class="seg-btn" data-tab="friends" role="tab">好友</button>
+          <button class="seg-btn" data-tab="months" role="tab">按月浏览</button>
+          <button class="seg-btn" data-tab="orphans" role="tab">孤儿</button>
+        </div>
+
+        <div class="sidebar-controls" id="sidebarControls">
+          <div class="search-wrap">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>
+            </svg>
+            <input type="text" id="chatSearchInput" placeholder="搜索群名、好友备注或 QQ 号..." autocomplete="off" />
+          </div>
+          <div class="control-row">
+            <select id="chatSortSelect" aria-label="排序方式">
+              <option value="bytes">按总占用排序</option>
+              <option value="unique_bytes">按独享可释放排序</option>
+              <option value="files">按文件数排序</option>
+            </select>
+            <button class="btn-text btn-text-danger" id="selectVisibleBtn" title="将当前列表前 5 项标记为待删除">标删前 5</button>
+          </div>
+          <div class="folder-chips" id="cleanupFolderChips" title="统计与清理计划包含的媒体目录">
+            <label class="chip-check"><input type="checkbox" value="Pic" checked /><span>Pic</span></label>
+            <label class="chip-check"><input type="checkbox" value="Video" checked /><span>Video</span></label>
+            <label class="chip-check"><input type="checkbox" value="Emoji" checked /><span>Emoji</span></label>
+            <label class="chip-check"><input type="checkbox" value="File" /><span>File</span></label>
+            <label class="chip-check"><input type="checkbox" value="Ptt" /><span>Ptt</span></label>
+          </div>
+        </div>
+
+        <div class="sidebar-legend hidden" id="sidebarLegend"></div>
+
+        <div class="sidebar-list" id="sidebarList">
+          <div class="empty-hint">正在加载数据...</div>
+        </div>
+      </aside>
+
+      <!-- Right Pane: Visual Media Gallery Inspector -->
+      <section class="inspector">
+        <div class="inspector-header" id="inspectorHeader">
+          <div class="inspector-title-block">
+            <h2 id="inspectorTitle">选择一个会话或月份</h2>
+            <p class="inspector-sub" id="inspectorSub">点击左侧条目即可直接预览图片、视频，区分原图与缩略图及共享保护状态。</p>
+          </div>
+          <div class="inspector-header-actions" id="inspectorActions"></div>
+        </div>
+
+        <div class="inspector-toolbar" id="inspectorToolbar">
+          <div class="toolbar-row">
+            <div class="pill-group" id="variantPills">
+              <button class="pill active" data-variant="all">全部</button>
+              <button class="pill" data-variant="ori">仅原图 Ori</button>
+              <button class="pill" data-variant="thumb">仅缩略图</button>
+              <button class="pill" data-variant="unique">仅独享可删</button>
+              <button class="pill" data-variant="shared">被共用</button>
+            </div>
+            <div class="toolbar-right">
+              <div class="month-picker-wrap" id="monthPickerWrap">
+                <button class="btn btn-subtle month-picker-btn" id="monthPickerBtn" type="button">
+                  <span id="monthPickerLabel">全部月份</span>
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m6 9 6 6 6-6"/></svg>
+                </button>
+                <div class="month-popover hidden" id="monthPickerPopover">
+                  <div class="month-pop-head">
+                    <span class="month-pop-title" id="monthPopSummary">按月多选</span>
+                    <div class="month-pop-actions">
+                      <button class="btn-text" id="monthSelectAllBtn" type="button">全选</button>
+                      <button class="btn-text" id="monthInvertBtn" type="button">反选</button>
+                      <button class="btn-text" id="monthClearBtn" type="button">清空</button>
+                    </div>
+                  </div>
+                  <div class="month-pop-list" id="monthPickerList"></div>
+                </div>
+              </div>
+              <select id="gallerySortSelect" aria-label="排序">
+                <option value="size">最大优先</option>
+                <option value="newest">最新优先</option>
+                <option value="oldest">最旧优先</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="toolbar-row gallery-folder-row" id="galleryFolderBar">
+            <span class="folder-bar-label">媒体类型</span>
+            <div class="gallery-folder-chips" id="galleryFolderChips">
+              <label class="folder-pill-check" data-folder="Pic"><input type="checkbox" value="Pic" checked /><span class="fdot" style="background:var(--c-pic-ori)"></span><span>Pic 图片</span><em class="fsize"></em></label>
+              <label class="folder-pill-check" data-folder="Video"><input type="checkbox" value="Video" checked /><span class="fdot" style="background:var(--c-video)"></span><span>Video 视频</span><em class="fsize"></em></label>
+              <label class="folder-pill-check" data-folder="Emoji"><input type="checkbox" value="Emoji" checked /><span class="fdot" style="background:var(--c-emoji)"></span><span>Emoji 表情</span><em class="fsize"></em></label>
+              <label class="folder-pill-check" data-folder="File"><input type="checkbox" value="File" checked /><span class="fdot" style="background:var(--c-file)"></span><span>File 文件</span><em class="fsize"></em></label>
+              <label class="folder-pill-check" data-folder="Ptt"><input type="checkbox" value="Ptt" checked /><span class="fdot" style="background:var(--c-ptt)"></span><span>Ptt 语音</span><em class="fsize"></em></label>
+            </div>
+            <div class="folder-bar-actions">
+              <button class="btn-text" id="galleryFolderAllBtn" type="button">全选</button>
+              <button class="btn-text" id="galleryFolderInvertBtn" type="button">反选</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="gallery-scroll" id="galleryScroll">
+          <div class="gallery-grid" id="galleryGrid"></div>
+          <div class="gallery-footer" id="galleryFooter"></div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Floating Unified Cleanup Plan Dock -->
+    <div class="selection-dock hidden" id="selectionDock">
+      <div class="plan-cart-popover hidden" id="planCartPopover">
+        <div class="cart-pop-head">
+          <span>已加入清理计划的条目</span>
+          <button class="btn-text" id="cartPopCloseBtn" type="button">收起</button>
+        </div>
+        <div class="cart-pop-list" id="planCartList"></div>
+      </div>
+      <button class="dock-toggle-btn" id="dockToggleCartBtn" type="button" title="点击展开/收起清理计划明细">
+        <span class="dock-del-dot" aria-hidden="true"></span>
+        <span class="dock-count" id="dockCount">清理计划 · 0 项</span>
+        <span class="dock-sep">·</span>
+        <span class="dock-meta" id="dockMeta">点击查看明细</span>
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="m18 15-6-6-6 6"/></svg>
+      </button>
+      <div class="dock-actions">
+        <button class="btn btn-ghost" id="clearSelectionBtn">清空计划</button>
+        <button class="btn btn-danger" id="generatePlanBtn">生成清理预览 (Dry-Run)</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 1: Analyze / Passphrase Unlock -->
+  <div class="modal-backdrop hidden" id="analyzeModal">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>解锁按群 / 好友对齐分析</h3>
+        <button class="btn btn-icon" data-close-modal="analyzeModal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-desc">
+          为了把 <code>nt_data\Pic</code> 里的 MD5 媒体精确映射到具体群聊和好友，需要先将本地加密数据库（<code>nt_msg.db</code>、<code>group_info.db</code>、<code>profile_info.db</code>）<strong>只读复制并解密</strong>到工作目录 <code id="workPathLabel">work</code>，不会改动 QQ 原始数据。
+        </p>
+
+        <div class="step-box">
+          <div class="step-num">1</div>
+          <div class="step-content">
+            <div class="step-title">准备本机 QQNT 的 16 位数据库密钥</div>
+            <p class="step-note">本项目<strong>不内置也不分发</strong>密钥提取工具。请先彻底退出 QQ，并参考仓库中的 <code>docs/decryption.md</code> 获取当前账号对应的 16 位 SQLCipher passphrase。</p>
+          </div>
+        </div>
+
+        <div class="step-box">
+          <div class="step-num">2</div>
+          <div class="step-content">
+            <div class="step-title">退出 QQ 后，在此输入 16 位密钥开始只读导出与索引</div>
+            <div class="form-row">
+              <input type="password" id="passphraseInput" maxlength="16" placeholder="输入 16 位 passphrase（仅在本机 127.0.0.1 使用）" autocomplete="off" />
+              <select id="hmacSelect" aria-label="HMAC 算法">
+                <option value="AUTO">自动检测 HMAC（推荐）</option>
+                <option value="HMAC_SHA512">HMAC_SHA512</option>
+                <option value="HMAC_SHA1">HMAC_SHA1</option>
+                <option value="HMAC_SHA256">HMAC_SHA256</option>
+              </select>
+            </div>
+            <div class="inline-alert warn hidden" id="analyzeQqWarn">
+              检测到 QQ 正在运行！请先从系统托盘彻底退出 QQ，再点击开始分析。
+            </div>
+            <div class="inline-alert error hidden" id="analyzeErrorBox"></div>
+            <pre class="log-box hidden" id="analyzeLogBox"></pre>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" data-close-modal="analyzeModal">关闭</button>
+        <button class="btn btn-primary" id="startAnalyzeBtn">开始只读解密与分析</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 2: Dry-Run Preview & Safe Delete Confirmation -->
+  <div class="modal-backdrop hidden" id="planModal">
+    <div class="modal-card modal-wide">
+      <div class="modal-head">
+        <h3>安全清理预览（Dry-Run 已通过）</h3>
+        <button class="btn btn-icon" data-close-modal="planModal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body" id="planModalBody">
+        <div class="plan-stats" id="planStats"></div>
+        <div class="inline-alert info" id="planProtectBanner"></div>
+        <div class="inline-alert warn hidden" id="planQqWarn">
+          检测到 QQ 正在运行，执行物理删除前必须先从托盘退出 QQ。
+        </div>
+        <div class="inline-alert error hidden" id="planErrorBox"></div>
+        <div class="inline-alert success hidden" id="planSuccessBox"></div>
+
+        <div class="plan-preview-head">
+          <span>待删除文件抽样（按体积从大到小展示前 80 项）</span>
+          <code id="planCsvPath"></code>
+        </div>
+        <div class="plan-table-wrap">
+          <table class="plan-table">
+            <thead>
+              <tr>
+                <th>预览</th>
+                <th>目录</th>
+                <th>文件相对路径</th>
+                <th class="num">大小</th>
+              </tr>
+            </thead>
+            <tbody id="planTableBody"></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <span class="foot-note">只删除媒体缓存文件，绝不修改聊天文字数据库，删除后写入 deleted.csv 审计日志。</span>
+        <div class="foot-btns">
+          <button class="btn btn-ghost" data-close-modal="planModal">取消</button>
+          <button class="btn btn-danger" id="confirmDeleteBtn">确认执行物理删除</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal 3: Media Preview & Playback Settings -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal-card modal-settings">
+      <div class="modal-head">
+        <h3>媒体预览与播放设置</h3>
+        <button class="btn btn-icon" data-close-modal="settingsModal" aria-label="关闭">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-group">
+          <div class="setting-group-title">视频预览（封面始终加载）</div>
+          <div class="setting-row">
+            <div class="setting-label">
+              <strong>网格视频播放方式</strong>
+              <span>自动播放仅作用于当前屏幕内可见卡片，并限制并发连接，避免卡顿</span>
+            </div>
+            <select id="settingVideoMode">
+              <option value="inline">可见时静音自动播放（推荐）</option>
+              <option value="hover">封面 + 悬停预览播放</option>
+              <option value="poster">仅显示封面，点开播放</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label">
+              <strong>视频自动播放体积上限</strong>
+              <span>超过该体积的视频仅展示封面，需手动点击播放</span>
+            </div>
+            <select id="settingVideoMaxMB">
+              <option value="0">关闭自动播放</option>
+              <option value="5">5 MB</option>
+              <option value="10">10 MB</option>
+              <option value="20">20 MB（默认）</option>
+              <option value="50">50 MB</option>
+              <option value="100">100 MB</option>
+              <option value="-1">不限制</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label">
+              <strong>灯箱放大打开视频时</strong>
+              <span>控制点击视频卡片进入大图灯箱后的播放行为</span>
+            </div>
+            <select id="settingLightboxVideo">
+              <option value="limit">不超过体积上限时自动播放</option>
+              <option value="always">总是自动播放</option>
+              <option value="manual">始终手动点击播放</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-group-title">动图预览（GIF / WebP）</div>
+          <div class="setting-row">
+            <div class="setting-label">
+              <strong>网格动图播放方式</strong>
+              <span>正常大小的动图可直接动态展示；超大动图自动回退静态封面</span>
+            </div>
+            <select id="settingGifMode">
+              <option value="auto">直接正常播放动图（默认）</option>
+              <option value="hover">静帧封面 + 悬停播放动图</option>
+              <option value="static">网格仅显示静帧，点开播放</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <div class="setting-label">
+              <strong>动图自动播放体积上限</strong>
+              <span>超过该体积的 GIF 网格仅加载首帧缩略图（悬停或点开可看动图）</span>
+            </div>
+            <select id="settingGifMaxMB">
+              <option value="0">网格不自动播动图</option>
+              <option value="2">2 MB</option>
+              <option value="5">5 MB</option>
+              <option value="10">10 MB（默认）</option>
+              <option value="20">20 MB</option>
+              <option value="50">50 MB</option>
+              <option value="-1">不限制</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="setting-group">
+          <div class="setting-group-title">语音 / 音频预览（SILK v3 / AMR / MP3 / WAV）</div>
+          <div class="setting-row">
+            <div class="setting-label">
+              <strong>灯箱打开语音时自动播放</strong>
+              <span>自动将 QQ SILK v3 / AMR 语音实时解码为浏览器可播 WAV</span>
+            </div>
+            <label class="toggle-switch">
+              <input type="checkbox" id="settingAudioAutoplay" checked />
+              <span class="toggle-slider"></span>
+            </label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn btn-ghost" id="resetSettingsBtn" type="button">恢复默认</button>
+        <div class="foot-btns">
+          <button class="btn btn-primary" data-close-modal="settingsModal" type="button">完成</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lightbox Modal -->
+  <div class="lightbox hidden" id="lightbox">
+    <button class="lb-close" id="lbCloseBtn" aria-label="关闭">&times;</button>
+    <button class="lb-nav lb-prev" id="lbPrevBtn" aria-label="上一张">&#8249;</button>
+    <div class="lb-stage" id="lbStage"></div>
+    <button class="lb-nav lb-next" id="lbNextBtn" aria-label="下一张">&#8250;</button>
+    <div class="lb-bar">
+      <div class="lb-info">
+        <div class="lb-meta" id="lbMeta"></div>
+        <div class="lb-sources hidden" id="lbSources"></div>
+      </div>
+      <div class="lb-actions">
+        <button class="btn btn-mini lb-select-btn" id="lbToggleSelectBtn" type="button" title="快捷键 Space">☐ 标记删除</button>
+        <button class="btn btn-mini" id="lbCopyPathBtn" type="button">复制路径</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast -->
+  <div class="toast hidden" id="toast"></div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,2647 @@
+"""Local web console for QQNT chat media inspection and safe per-chat cleanup."""
+
+import argparse
+import csv
+import hashlib
+import http.server
+import io
+import json
+import mimetypes
+import os
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import webbrowser
+from collections import OrderedDict, defaultdict
+from contextlib import closing
+from pathlib import Path
+
+try:
+    from PIL import Image, ImageOps
+    HAS_PIL = True
+except Exception:
+    HAS_PIL = False
+
+try:
+    import cv2
+    HAS_CV2 = True
+except Exception:
+    HAS_CV2 = False
+
+try:
+    import pysilk
+    HAS_PYSILK = True
+except Exception:
+    HAS_PYSILK = False
+
+FFMPEG_BIN = shutil.which("ffmpeg")
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+from plan_by_chat import (
+    ALL_FOLDERS,
+    CHAT_TABLES,
+    HEX_RE,
+    MEDIA_STEM,
+    PLAN_HEADER,
+    csv_bytes,
+    file_version,
+    ident,
+    is_reparse,
+    message_refs,
+    open_plain,
+    snapshot,
+    write_atomic,
+)
+from qq_db import friend_names, group_names
+
+WEB_DIR = SCRIPT_DIR.parent / "web"
+MONTH_RE = re.compile(r"^\d{4}-\d{2}$")
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"}
+VIDEO_EXTS = {".mp4", ".mov", ".webm", ".mkv", ".avi"}
+AUDIO_EXTS = {".amr", ".silk", ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus", ".wma"}
+
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("video/mp4", ".mp4")
+mimetypes.add_type("audio/mp4", ".m4a")
+mimetypes.add_type("audio/ogg", ".opus")
+
+
+def sniff_image_format(path: Path) -> tuple[str, bool]:
+    """Inspect magic bytes of an image file to detect true format & animation.
+
+    QQNT frequently stores animated GIF stickers with .jpg or .png extensions.
+    Returns (real_ext, is_animated), e.g. (".gif", True).
+    """
+    try:
+        with path.open("rb") as f:
+            head = f.read(64)
+    except OSError:
+        return "", False
+    if len(head) < 6:
+        return "", False
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif", True
+    if head.startswith(b"RIFF") and head[8:12] == b"WEBP":
+        return ".webp", (b"ANIM" in head or b"ANMF" in head)
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        # APNG contains an acTL chunk before IDAT
+        is_apng = b"acTL" in head
+        return ".png", is_apng
+    if head.startswith(b"\xff\xd8\xff"):
+        return ".jpg", False
+    if head.startswith(b"BM"):
+        return ".bmp", False
+    return "", False
+
+
+def check_qq_running() -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        res = subprocess.run(
+            ["tasklist.exe", "/FI", "IMAGENAME eq QQ.exe", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            timeout=5,
+        )
+        return b'"qq.exe"' in res.stdout.lower()
+    except Exception:
+        return False
+
+
+def classify_media_file(nt_data: Path, path: Path) -> dict:
+    rel = path.relative_to(nt_data)
+    parts = rel.parts
+    folder = parts[0] if parts else "Other"
+    month = ""
+    for part in parts[1:-1]:
+        if MONTH_RE.match(part):
+            month = part
+            break
+
+    ext = path.suffix.lower()
+    stem = path.stem
+    m = MEDIA_STEM.fullmatch(stem)
+    md5 = m.group(1).lower() if m else ""
+
+    variant = folder.lower()
+    if folder == "Pic":
+        lower_parts = [p.lower() for p in parts]
+        if "ori" in lower_parts:
+            variant = "ori"
+        elif "thumb" in lower_parts:
+            if stem.lower().endswith("_720"):
+                variant = "thumb_720"
+            elif stem.lower().endswith("_0"):
+                variant = "thumb_0"
+            else:
+                variant = "thumb"
+        else:
+            variant = "pic"
+    elif folder == "Video":
+        variant = "video" if ext in VIDEO_EXTS else "video_thumb"
+    elif folder == "Emoji":
+        variant = "emoji"
+    elif folder == "File":
+        variant = "file"
+    elif folder == "Ptt":
+        variant = "ptt"
+
+    media_kind = "other"
+    if ext in IMAGE_EXTS:
+        media_kind = "image"
+    elif ext in VIDEO_EXTS:
+        media_kind = "video"
+    elif ext in AUDIO_EXTS:
+        media_kind = "audio"
+
+    return {
+        "rel": rel.as_posix(),
+        "name": path.name,
+        "folder": folder,
+        "month": month,
+        "md5": md5,
+        "variant": variant,
+        "media_kind": media_kind,
+        "ext": ext,
+    }
+
+
+class MediaState:
+    """Thread-safe lazy cache for disk media index and decrypted chat alignments."""
+
+    def __init__(self, ntqq: Path, work: Path, sqlcipher: Path):
+        self.ntqq = ntqq.resolve()
+        self.work = work.resolve()
+        self.sqlcipher = sqlcipher.resolve()
+        self.lock = threading.RLock()
+        self._disk_build_lock = threading.Lock()
+        self._chat_build_lock = threading.Lock()
+        self._progress_lock = threading.Lock()
+        self._warming = False
+
+        # Live indexing progress (read lock-free relative to build locks)
+        self.index_progress: dict = {
+            "phase": "idle",       # idle | disk | chat | ready | error
+            "percent": 0.0,
+            "stage_label": "准备建立索引...",
+            "detail": "",
+            "files_scanned": 0,
+            "bytes_scanned": 0,
+            "rows_scanned": 0,
+            "rows_total": 0,
+            "matched_md5s": 0,
+            "started_at": 0.0,
+            "elapsed_sec": 0.0,
+            "has_snapshot": False,
+            "error": None,
+        }
+
+        # Disk index cache
+        self.disk_ready = False
+        self.disk_building = False
+        self.disk_built_at = 0.0
+        self.all_files: list[dict] = []
+        self.by_md5: dict[str, list[dict]] = defaultdict(list)
+        self.disk_summary: dict = {}
+
+        # Snapshot / per-chat cache
+        self.chat_ready = False
+        self.chat_building = False
+        self.chat_snapshot_dir: str | None = None
+        self.chat_error: str | None = None
+        self.md5_chats: dict[str, set[tuple[str, str]]] = defaultdict(set)
+        self.chat_md5s: dict[tuple[str, str], set[str]] = defaultdict(set)
+        self.group_meta: dict[str, str] = {}
+        self.friend_meta: dict[str, tuple[str, str]] = {}
+        self.orphan_files: list[dict] = []
+
+        # Background Analyze job state
+        self.analyze_job = {
+            "running": False,
+            "status": "idle",
+            "logs": [],
+            "error": None,
+            "started_at": None,
+            "finished_at": None,
+        }
+
+    def _set_progress(self, **kwargs):
+        with self._progress_lock:
+            self.index_progress.update(kwargs)
+            started = self.index_progress.get("started_at") or 0.0
+            if started > 0:
+                self.index_progress["elapsed_sec"] = round(max(0.0, time.time() - started), 1)
+
+    def get_progress(self) -> dict:
+        with self._progress_lock:
+            out = dict(self.index_progress)
+            started = out.get("started_at") or 0.0
+            if out["phase"] in ("disk", "chat") and started > 0:
+                out["elapsed_sec"] = round(max(0.0, time.time() - started), 1)
+            return out
+
+    def start_warmup_async(self):
+        with self._progress_lock:
+            if self._warming or self.index_progress.get("phase") == "ready":
+                return
+            self._warming = True
+            self.index_progress.update({
+                "phase": "disk",
+                "percent": 0.5,
+                "stage_label": "阶段 1/2 · 准备扫描本地媒体目录...",
+                "detail": "",
+                "files_scanned": 0,
+                "bytes_scanned": 0,
+                "rows_scanned": 0,
+                "rows_total": 0,
+                "matched_md5s": 0,
+                "started_at": time.time(),
+                "elapsed_sec": 0.0,
+                "error": None,
+            })
+
+        def _worker():
+            try:
+                self.get_overview()
+            except Exception as exc:
+                self._set_progress(phase="error", error=str(exc), stage_label="索引构建失败")
+            finally:
+                with self._progress_lock:
+                    self._warming = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def invalidate(self):
+        with self.lock:
+            self.disk_ready = False
+            self.chat_ready = False
+            self.chat_snapshot_dir = None
+            self.chat_error = None
+            self.all_files = []
+            self.by_md5 = defaultdict(list)
+            self.disk_summary = {}
+            self.md5_chats = defaultdict(set)
+            self.chat_md5s = defaultdict(set)
+            self.orphan_files = []
+        with self._progress_lock:
+            self.index_progress.update({
+                "phase": "idle",
+                "percent": 0.0,
+                "stage_label": "准备重新扫描...",
+                "detail": "",
+                "files_scanned": 0,
+                "bytes_scanned": 0,
+                "rows_scanned": 0,
+                "rows_total": 0,
+                "matched_md5s": 0,
+                "started_at": 0.0,
+                "elapsed_sec": 0.0,
+                "error": None,
+            })
+
+    def get_snapshot_info(self) -> dict:
+        snap_file = self.work / "snapshot.json"
+        if not snap_file.is_file():
+            return {"has_snapshot": False, "snapshot_fresh": False, "snapshot_dir": None, "snapshot_error": None}
+        args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
+        try:
+            folder, manifest = snapshot(args, fresh=False)
+        except Exception as exc:
+            return {"has_snapshot": False, "snapshot_fresh": False, "snapshot_dir": None, "snapshot_error": str(exc)}
+        fresh = True
+        fresh_err = None
+        try:
+            # Check source mtimes/sizes without failing solely because QQ is running
+            from plan_by_chat import sources
+            if sources(self.ntqq) != manifest["sources"]:
+                fresh = False
+                fresh_err = "QQ 数据库已更新，建议退出 QQ 后重新分析以获取最新快照。"
+        except Exception as exc:
+            fresh = False
+            fresh_err = str(exc)
+        return {
+            "has_snapshot": True,
+            "snapshot_fresh": fresh,
+            "snapshot_dir": folder.name,
+            "snapshot_path": str(folder),
+            "snapshot_error": fresh_err,
+        }
+
+    def ensure_disk_index(self):
+        with self.lock:
+            if self.disk_ready:
+                return
+        with self._disk_build_lock:
+            with self.lock:
+                if self.disk_ready:
+                    return
+            has_snap = self.get_snapshot_info()["has_snapshot"]
+            disk_max_pct = 26.0 if has_snap else 98.0
+            stage_prefix = "阶段 1/2" if has_snap else "扫描磁盘"
+            with self._progress_lock:
+                if not self.index_progress.get("started_at"):
+                    self.index_progress["started_at"] = time.time()
+            self._set_progress(
+                phase="disk",
+                percent=1.0,
+                has_snapshot=has_snap,
+                stage_label=f"{stage_prefix} · 正在扫描 nt_data 目录结构...",
+                detail="",
+                files_scanned=0,
+                bytes_scanned=0,
+                error=None,
+            )
+
+            nt_data = self.ntqq / "nt_data"
+            all_files: list[dict] = []
+            by_md5: dict[str, list[dict]] = defaultdict(list)
+            cat_stats = {f: {"bytes": 0, "files": 0} for f in ALL_FOLDERS}
+            pic_sub = {"ori_bytes": 0, "ori_files": 0, "thumb_bytes": 0, "thumb_files": 0}
+            month_stats: dict[str, dict] = defaultdict(
+                lambda: {"month": "", "bytes": 0, "files": 0, "Pic": 0, "Video": 0, "Emoji": 0, "File": 0, "Ptt": 0}
+            )
+
+            nt_data_str = str(nt_data)
+            prefix_len = len(nt_data_str.rstrip("\\/")) + 1
+            scanned_files = 0
+            scanned_bytes = 0
+
+            # Pre-collect 1st-level work buckets (e.g. Pic/2024-02, Video/2025-07, Emoji/emoji-recv) for smooth % progress
+            work_units: list[tuple[str, str, str, str, bool, bool]] = []
+            root_files_to_scan: list[tuple[str, os.DirEntry]] = []
+            if nt_data.is_dir() and not is_reparse(nt_data.lstat()):
+                for folder in ALL_FOLDERS:
+                    start = nt_data / folder
+                    if not start.is_dir():
+                        continue
+                    try:
+                        if is_reparse(start.lstat()):
+                            continue
+                        with os.scandir(str(start)) as top_it:
+                            for entry in top_it:
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if is_reparse(st):
+                                    continue
+                                if stat.S_ISDIR(st.st_mode):
+                                    dname = entry.name
+                                    m0 = dname if MONTH_RE.match(dname) else ""
+                                    dl = dname.lower()
+                                    work_units.append((
+                                        folder,
+                                        entry.path,
+                                        f"{folder}/{dname}",
+                                        m0,
+                                        folder == "Pic" and dl == "ori",
+                                        folder == "Pic" and dl == "thumb",
+                                    ))
+                                elif stat.S_ISREG(st.st_mode):
+                                    root_files_to_scan.append((folder, entry))
+                    except OSError:
+                        continue
+
+            def _record_file(folder: str, entry_path: str, fname: str, cur_month: str, in_ori: bool, in_thumb: bool, st: os.stat_result):
+                nonlocal scanned_files, scanned_bytes
+                rel = entry_path[prefix_len:].replace("\\", "/")
+                dot = fname.rfind(".")
+                stem = fname[:dot] if dot > 0 else fname
+                ext = fname[dot:].lower() if dot > 0 else ""
+                m = MEDIA_STEM.fullmatch(stem)
+                md5 = m.group(1).lower() if m else ""
+
+                if folder == "Pic":
+                    if in_ori:
+                        variant = "ori"
+                    elif in_thumb:
+                        sl = stem.lower()
+                        if sl.endswith("_720"):
+                            variant = "thumb_720"
+                        elif sl.endswith("_0"):
+                            variant = "thumb_0"
+                        else:
+                            variant = "thumb"
+                    else:
+                        variant = "pic"
+                elif folder == "Video":
+                    variant = "video" if ext in VIDEO_EXTS else "video_thumb"
+                else:
+                    variant = folder.lower()
+
+                if ext in IMAGE_EXTS:
+                    media_kind = "image"
+                elif ext in VIDEO_EXTS:
+                    media_kind = "video"
+                elif ext in AUDIO_EXTS:
+                    media_kind = "audio"
+                else:
+                    media_kind = "other"
+
+                size = st.st_size
+                meta = {
+                    "rel": rel,
+                    "name": fname,
+                    "folder": folder,
+                    "month": cur_month,
+                    "md5": md5,
+                    "variant": variant,
+                    "media_kind": media_kind,
+                    "ext": ext,
+                    "bytes": size,
+                    "mtime": int(st.st_mtime),
+                }
+                all_files.append(meta)
+                if md5:
+                    by_md5[md5].append(meta)
+                cat_stats[folder]["bytes"] += size
+                cat_stats[folder]["files"] += 1
+                if folder == "Pic":
+                    if variant == "ori":
+                        pic_sub["ori_bytes"] += size
+                        pic_sub["ori_files"] += 1
+                    else:
+                        pic_sub["thumb_bytes"] += size
+                        pic_sub["thumb_files"] += 1
+                mkey = cur_month or "未分月"
+                ms = month_stats[mkey]
+                ms["month"] = mkey
+                ms["bytes"] += size
+                ms["files"] += 1
+                ms[folder] += size
+                scanned_files += 1
+                scanned_bytes += size
+
+            for folder, entry in root_files_to_scan:
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                _record_file(folder, entry.path, entry.name, "", False, False, st)
+
+            total_units = max(1, len(work_units))
+            for u_idx, (folder, u_path, u_label, u_month, u_ori, u_thumb) in enumerate(work_units):
+                base_pct = 1.0 + (disk_max_pct - 1.0) * (u_idx / total_units)
+                self._set_progress(
+                    phase="disk",
+                    percent=round(base_pct, 1),
+                    stage_label=f"{stage_prefix} · 扫描本地媒体目录 ({u_label})",
+                    detail=f"已扫描 {scanned_files:,} 个文件 · {scanned_bytes / (1024**3):.2f} GB",
+                    files_scanned=scanned_files,
+                    bytes_scanned=scanned_bytes,
+                )
+                stack = [(u_path, u_month, u_ori, u_thumb)]
+                while stack:
+                    cur_dir, cur_month, in_ori, in_thumb = stack.pop()
+                    try:
+                        with os.scandir(cur_dir) as it:
+                            for entry in it:
+                                try:
+                                    st = entry.stat(follow_symlinks=False)
+                                except OSError:
+                                    continue
+                                if is_reparse(st):
+                                    continue
+                                mode = st.st_mode
+                                if stat.S_ISDIR(mode):
+                                    dname = entry.name
+                                    next_month = cur_month or (dname if MONTH_RE.match(dname) else "")
+                                    dl = dname.lower()
+                                    stack.append((
+                                        entry.path,
+                                        next_month,
+                                        in_ori or (folder == "Pic" and dl == "ori"),
+                                        in_thumb or (folder == "Pic" and dl == "thumb"),
+                                    ))
+                                    continue
+                                if not stat.S_ISREG(mode):
+                                    continue
+                                _record_file(folder, entry.path, entry.name, cur_month, in_ori, in_thumb, st)
+                                if scanned_files % 1200 == 0:
+                                    self._set_progress(
+                                        files_scanned=scanned_files,
+                                        bytes_scanned=scanned_bytes,
+                                        detail=f"已扫描 {scanned_files:,} 个文件 · {scanned_bytes / (1024**3):.2f} GB",
+                                    )
+                    except OSError:
+                        continue
+
+            total_bytes = sum(v["bytes"] for v in cat_stats.values())
+            total_files = sum(v["files"] for v in cat_stats.values())
+            months_sorted = sorted(
+                month_stats.values(),
+                key=lambda x: (x["month"] != "未分月", x["month"]),
+                reverse=True,
+            )
+
+            with self.lock:
+                self.all_files = all_files
+                self.by_md5 = by_md5
+                self.disk_summary = {
+                    "total_bytes": total_bytes,
+                    "total_files": total_files,
+                    "categories": cat_stats,
+                    "pic_breakdown": pic_sub,
+                    "months": months_sorted,
+                }
+                self.disk_ready = True
+                self.disk_built_at = time.time()
+
+            self._set_progress(
+                phase="chat" if has_snap else "ready",
+                percent=disk_max_pct if has_snap else 100.0,
+                stage_label="阶段 2/2 · 准备读取解密聊天记录..." if has_snap else "本地磁盘媒体索引完成",
+                detail=f"共 {total_files:,} 个文件 · {total_bytes / (1024**3):.2f} GB",
+                files_scanned=total_files,
+                bytes_scanned=total_bytes,
+            )
+
+    def ensure_chat_index(self):
+        self.ensure_disk_index()
+        snap_info = self.get_snapshot_info()
+        if not snap_info["has_snapshot"]:
+            with self.lock:
+                self.chat_ready = False
+                self.chat_snapshot_dir = None
+            self._set_progress(phase="ready", percent=100.0, has_snapshot=False, stage_label="本地磁盘媒体索引完成")
+            return
+
+        with self._chat_build_lock:
+            with self.lock:
+                if self.chat_ready and self.chat_snapshot_dir == snap_info["snapshot_dir"]:
+                    self._set_progress(phase="ready", percent=100.0, stage_label="索引就绪")
+                    return
+
+            args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
+            try:
+                folder, _ = snapshot(args, fresh=False)
+                index_keys = set(self.by_md5.keys())
+                md5_chats: dict[str, set[tuple[str, str]]] = defaultdict(set)
+                chat_md5s: dict[tuple[str, str], set[str]] = defaultdict(set)
+                referenced_md5s: set[str] = set()
+
+                table_labels = {
+                    "group_msg_table": "群聊消息",
+                    "c2c_msg_table": "好友消息",
+                    "dataline_msg_table": "文件传输助手",
+                    "discuss_msg_table": "讨论组消息",
+                    "c2c_temp_msg_table": "临时会话",
+                    "service_assistant_msg_table": "服务号",
+                }
+
+                self._set_progress(
+                    phase="chat",
+                    percent=27.0,
+                    has_snapshot=True,
+                    stage_label="阶段 2/2 · 统计聊天数据库消息总量...",
+                )
+
+                with closing(open_plain(folder / "nt_msg.plain.db")) as db:
+                    tables = {
+                        name: {column[1] for column in db.execute(f"PRAGMA table_info({ident(name)})")}
+                        for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                    }
+                    for name, (_, id_column) in CHAT_TABLES.items():
+                        if not {id_column, "40800"} <= tables.get(name, set()):
+                            raise ValueError(f"Unsupported message schema in {name}.")
+                    if "dataline_msg_table" in tables and "40800" not in tables["dataline_msg_table"]:
+                        raise ValueError("Unsupported message schema in dataline_msg_table.")
+
+                    scan_plan: list[tuple[str, str, str, int]] = []
+                    total_rows = 0
+                    for name, columns in tables.items():
+                        if name in CHAT_TABLES:
+                            kind, id_column = CHAT_TABLES[name]
+                            id_sql = f"CAST({ident(id_column)} AS TEXT)"
+                        elif "40800" in columns:
+                            kind, id_sql = "", "NULL"
+                        else:
+                            continue
+                        cnt = db.execute(f"SELECT COUNT(*) FROM {ident(name)}").fetchone()[0]
+                        scan_plan.append((name, kind, id_sql, cnt))
+                        total_rows += cnt
+
+                    total_rows_safe = max(1, total_rows)
+                    rows_done = 0
+                    self._set_progress(
+                        phase="chat",
+                        percent=29.0,
+                        stage_label="阶段 2/2 · 开始对齐群聊 / 好友媒体引用...",
+                        rows_scanned=0,
+                        rows_total=total_rows,
+                        detail=f"共 {total_rows:,} 条聊天记录待扫描",
+                    )
+
+                    for name, kind, id_sql, _cnt in scan_plan:
+                        friendly = table_labels.get(name, name)
+                        cur_label = f"阶段 2/2 · 对齐聊天消息（{friendly}）"
+                        self._set_progress(stage_label=cur_label)
+                        for chat_id, payload in db.execute(f'SELECT {id_sql}, CAST("40800" AS BLOB) FROM {ident(name)}'):
+                            rows_done += 1
+                            if payload:
+                                hashes = {
+                                    h for m in HEX_RE.finditer(payload)
+                                    if (h := m.group().decode("ascii").lower()) in index_keys
+                                }
+                                if hashes:
+                                    referenced_md5s.update(hashes)
+                                    if kind in ("group", "friend") and chat_id:
+                                        chat = (kind, chat_id)
+                                        chat_md5s[chat].update(hashes)
+                                        for h in hashes:
+                                            md5_chats[h].add(chat)
+                                    else:
+                                        for h in hashes:
+                                            md5_chats[h].add(("other", "__other__"))
+                            if rows_done % 12000 == 0:
+                                pct = 29.0 + 67.0 * (rows_done / total_rows_safe)
+                                self._set_progress(
+                                    percent=round(min(96.0, pct), 1),
+                                    stage_label=cur_label,
+                                    rows_scanned=rows_done,
+                                    rows_total=total_rows,
+                                    matched_md5s=len(referenced_md5s),
+                                    detail=f"已扫描 {rows_done:,} / {total_rows:,} 条消息 · 已对齐 {len(referenced_md5s):,} 个媒体 MD5",
+                                )
+
+                self._set_progress(
+                    percent=97.5,
+                    stage_label="阶段 2/2 · 汇总群名、好友备注与孤儿统计...",
+                    rows_scanned=rows_done,
+                    rows_total=total_rows,
+                    matched_md5s=len(referenced_md5s),
+                    detail=f"共扫描 {rows_done:,} 条消息 · 匹配 {len(referenced_md5s):,} 个媒体 MD5",
+                )
+
+                g_names = {str(k): v for k, v in group_names(folder / "group_info.plain.db").items()}
+                f_names = friend_names(folder / "profile_info.plain.db")
+
+                orphans = [
+                    f for f in self.all_files
+                    if f["md5"] and f["md5"] not in referenced_md5s
+                ]
+                orphans.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+
+                with self.lock:
+                    self.md5_chats = md5_chats
+                    self.chat_md5s = chat_md5s
+                    self.group_meta = g_names
+                    self.friend_meta = f_names
+                    self.orphan_files = orphans
+                    self.chat_snapshot_dir = folder.name
+                    self.chat_ready = True
+                    self.chat_error = None
+
+                self._set_progress(
+                    phase="ready",
+                    percent=100.0,
+                    stage_label="索引构建完成",
+                    detail=f"已对齐 {len(referenced_md5s):,} 个媒体 MD5 · {len(orphans):,} 个孤儿文件",
+                )
+            except Exception as exc:
+                with self.lock:
+                    self.chat_ready = False
+                    self.chat_error = str(exc)
+                self._set_progress(
+                    phase="ready",
+                    percent=100.0,
+                    stage_label="本地磁盘索引完成（聊天库未对齐）",
+                    error=str(exc),
+                )
+
+    def get_overview(self) -> dict:
+        self.ensure_disk_index()
+        self.ensure_chat_index()
+        snap_info = self.get_snapshot_info()
+        with self.lock:
+            out = dict(self.disk_summary)
+            out["snapshot"] = snap_info
+            out["chat_ready"] = self.chat_ready
+            out["chat_error"] = self.chat_error
+            if self.chat_ready:
+                groups_cnt = sum(1 for k, _ in self.chat_md5s if k == "group")
+                friends_cnt = sum(1 for k, _ in self.chat_md5s if k == "friend")
+                out["groups_count"] = groups_cnt
+                out["friends_count"] = friends_cnt
+                out["orphan_bytes"] = sum(f["bytes"] for f in self.orphan_files)
+                out["orphan_files"] = len(self.orphan_files)
+                out["referenced_md5s"] = len(self.md5_chats)
+            else:
+                out["groups_count"] = 0
+                out["friends_count"] = 0
+                out["orphan_bytes"] = 0
+                out["orphan_files"] = 0
+                out["referenced_md5s"] = 0
+            return out
+
+    def get_chats(self, mode: str, folders: set[str], query: str, sort_by: str) -> list[dict]:
+        self.ensure_chat_index()
+        if not self.chat_ready:
+            return []
+        kind = "group" if mode == "groups" else "friend"
+        q = query.strip().lower()
+        rows = []
+        with self.lock:
+            for (chat_kind, chat_id), hashes in self.chat_md5s.items():
+                if chat_kind != kind:
+                    continue
+                if kind == "group":
+                    name = self.group_meta.get(chat_id, "")
+                    uin = chat_id
+                else:
+                    name, uin = self.friend_meta.get(chat_id, ("", ""))
+
+                if q and q not in (name or "").lower() and q not in chat_id.lower() and q not in (uin or "").lower():
+                    continue
+
+                total_bytes = 0
+                total_files = 0
+                unique_bytes = 0
+                unique_files = 0
+                shared_md5s = 0
+                by_folder = {f: 0 for f in ALL_FOLDERS}
+
+                for h in hashes:
+                    entries = [e for e in self.by_md5.get(h, ()) if e["folder"] in folders]
+                    if not entries:
+                        continue
+                    is_unique = len(self.md5_chats.get(h, ())) == 1
+                    if not is_unique:
+                        shared_md5s += 1
+                    for e in entries:
+                        b = e["bytes"]
+                        total_bytes += b
+                        total_files += 1
+                        by_folder[e["folder"]] += b
+                        if is_unique:
+                            unique_bytes += b
+                            unique_files += 1
+
+                if total_files == 0:
+                    continue
+
+                rows.append({
+                    "kind": kind,
+                    "id": chat_id,
+                    "name": name or (f"群 {chat_id}" if kind == "group" else (uin or chat_id)),
+                    "qq_number": uin,
+                    "bytes": total_bytes,
+                    "files": total_files,
+                    "unique_bytes": unique_bytes,
+                    "unique_files": unique_files,
+                    "shared_md5s": shared_md5s,
+                    "by_folder": by_folder,
+                })
+
+        if sort_by == "unique_bytes":
+            rows.sort(key=lambda r: (-r["unique_bytes"], -r["bytes"], r["id"]))
+        elif sort_by == "files":
+            rows.sort(key=lambda r: (-r["files"], -r["bytes"], r["id"]))
+        else:
+            rows.sort(key=lambda r: (-r["bytes"], -r["unique_bytes"], r["id"]))
+        return rows
+
+    def get_month_chats(self, month: str, folders: set[str]) -> list[dict]:
+        self.ensure_disk_index()
+        self.ensure_chat_index()
+        if not self.chat_ready:
+            return []
+        acc = defaultdict(lambda: {"bytes": 0, "unique_bytes": 0, "files": 0})
+        orphan_bytes = 0
+        orphan_files = 0
+        with self.lock:
+            for e in self.all_files:
+                if (e["month"] or "未分月") != month:
+                    continue
+                if e["folder"] not in folders:
+                    continue
+                md5 = e["md5"]
+                refs = self.md5_chats.get(md5) if md5 else None
+                if not refs:
+                    orphan_bytes += e["bytes"]
+                    orphan_files += 1
+                    continue
+                is_unique = len(refs) == 1
+                for ck in refs:
+                    if ck[0] not in ("group", "friend"):
+                        continue
+                    slot = acc[ck]
+                    slot["bytes"] += e["bytes"]
+                    slot["files"] += 1
+                    if is_unique:
+                        slot["unique_bytes"] += e["bytes"]
+
+            rows = []
+            for (kind, cid), st in acc.items():
+                if kind == "group":
+                    name = self.group_meta.get(cid, "") or f"群 {cid}"
+                    uin = cid
+                else:
+                    nick, uin = self.friend_meta.get(cid, ("", ""))
+                    name = nick or uin or cid
+                rows.append({
+                    "kind": kind,
+                    "id": cid,
+                    "month": month,
+                    "name": name,
+                    "qq_number": uin,
+                    "bytes": st["bytes"],
+                    "unique_bytes": st["unique_bytes"],
+                    "files": st["files"],
+                })
+            if orphan_files > 0:
+                rows.append({
+                    "kind": "orphan",
+                    "id": "all",
+                    "month": month,
+                    "name": "孤儿 / 未归属媒体",
+                    "qq_number": "",
+                    "bytes": orphan_bytes,
+                    "unique_bytes": orphan_bytes,
+                    "files": orphan_files,
+                })
+        rows.sort(key=lambda r: (-r["bytes"], r["id"]))
+        return rows
+
+    def get_chat_months(self, kind: str, chat_id: str, folders: set[str]) -> list[dict]:
+        self.ensure_disk_index()
+        self.ensure_chat_index()
+        if not self.chat_ready or kind not in ("group", "friend") or not chat_id:
+            return []
+        acc = defaultdict(lambda: {"bytes": 0, "unique_bytes": 0, "files": 0})
+        with self.lock:
+            hashes = self.chat_md5s.get((kind, chat_id), set())
+            for h in hashes:
+                entries = [e for e in self.by_md5.get(h, ()) if e["folder"] in folders]
+                if not entries:
+                    continue
+                is_unique = len(self.md5_chats.get(h, ())) == 1
+                for e in entries:
+                    mk = e["month"] or "未分月"
+                    slot = acc[mk]
+                    slot["bytes"] += e["bytes"]
+                    slot["files"] += 1
+                    if is_unique:
+                        slot["unique_bytes"] += e["bytes"]
+        rows = [
+            {
+                "month": mk,
+                "kind": kind,
+                "id": chat_id,
+                "bytes": st["bytes"],
+                "unique_bytes": st["unique_bytes"],
+                "files": st["files"],
+            }
+            for mk, st in acc.items()
+        ]
+        rows.sort(key=lambda r: (r["month"] != "未分月", r["month"]), reverse=True)
+        return rows
+
+    def _resolve_sources_unlocked(self, md5: str, max_items: int = 12) -> tuple[list[dict], int]:
+        if not self.chat_ready or not md5:
+            return [], 0
+        refs = self.md5_chats.get(md5)
+        if not refs:
+            return [], 0
+        resolved = []
+        for ck, cid in refs:
+            if ck == "group":
+                name = self.group_meta.get(cid, "") or f"群 {cid}"
+                uin = cid
+            elif ck == "friend":
+                nick, uin = self.friend_meta.get(cid, ("", ""))
+                name = nick or uin or cid
+            else:
+                continue
+            resolved.append({"kind": ck, "id": cid, "name": name, "qq_number": uin})
+        resolved.sort(key=lambda x: (0 if x["kind"] == "group" else 1, x["name"], x["id"]))
+        return resolved[:max_items], len(resolved)
+
+    def get_media(
+        self,
+        kind: str,
+        chat_id: str,
+        folder_filter: str,
+        month_filter: str,
+        variant_filter: str,
+        sort_by: str,
+        offset: int,
+        limit: int,
+        month_chats: str = "",
+        chats: str = "",
+        chat_months: str = "",
+    ) -> dict:
+        self.ensure_disk_index()
+        if kind in ("group", "friend", "orphan", "multi_months", "multi_chats", "disk"):
+            self.ensure_chat_index()
+            if kind in ("group", "friend", "orphan", "multi_chats") and not self.chat_ready:
+                return {"items": [], "total": 0, "months": [], "month_stats": [], "total_bytes": 0, "unique_bytes": 0}
+
+        selected_months = set()
+        if kind not in ("multi_months", "multi_chats") and month_filter and month_filter != "All":
+            selected_months = {x.strip() for x in month_filter.split(",") if x.strip()}
+
+        if folder_filter == "":
+            allowed_folders: set[str] | None = set()
+        elif folder_filter and folder_filter != "All":
+            allowed_folders = {x.strip() for x in folder_filter.split(",") if x.strip()}
+        else:
+            allowed_folders = None
+
+        folder_counts = defaultdict(lambda: {"files": 0, "bytes": 0})
+        m_acc = defaultdict(lambda: {"month": "", "bytes": 0, "files": 0})
+        filtered_raw: list[tuple[dict, int, bool]] = []
+
+        with self.lock:
+            chat_ready = self.chat_ready
+            md5_chats = self.md5_chats
+
+            def iter_candidates():
+                if kind == "disk":
+                    for e in self.all_files:
+                        yield e, None, None
+                elif kind == "multi_months":
+                    whole_months = {m.strip() for m in month_filter.split(",") if m.strip() and m.strip() != "All"}
+                    mc_by_month: dict[str, list[tuple[str, str]]] = defaultdict(list)
+                    for token in (month_chats or "").split(","):
+                        token = token.strip()
+                        if "|" not in token:
+                            continue
+                        m_part, chat_part = token.split("|", 1)
+                        if ":" not in chat_part:
+                            continue
+                        ck, cid = chat_part.split(":", 1)
+                        mc_by_month[m_part].append((ck, cid))
+
+                    seen_rel = set()
+                    for e in self.all_files:
+                        mkey = e["month"] or "未分月"
+                        matched = False
+                        refs = None
+                        if mkey in whole_months:
+                            matched = True
+                        elif mkey in mc_by_month:
+                            md5 = e["md5"]
+                            refs = md5_chats.get(md5) if (chat_ready and md5) else None
+                            for ck, cid in mc_by_month[mkey]:
+                                if ck == "orphan":
+                                    if not refs:
+                                        matched = True
+                                        break
+                                elif refs and (ck, cid) in refs:
+                                    matched = True
+                                    break
+                        if not matched:
+                            continue
+                        rel = e["rel"]
+                        if rel in seen_rel:
+                            continue
+                        seen_rel.add(rel)
+                        if refs is None and chat_ready and e["md5"]:
+                            refs = md5_chats.get(e["md5"])
+                        sc = (len(refs) if refs else 0) if chat_ready else 1
+                        uniq = (sc <= 1) if chat_ready else True
+                        yield e, sc, uniq
+                elif kind == "multi_chats":
+                    whole_chats: list[tuple[str, str]] = []
+                    for tok in (chats or "").split(","):
+                        tok = tok.strip()
+                        if ":" not in tok:
+                            continue
+                        ck, cid = tok.split(":", 1)
+                        if ck in ("group", "friend") and cid:
+                            whole_chats.append((ck, cid))
+                    cm_map: dict[tuple[str, str], set[str]] = defaultdict(set)
+                    for tok in (chat_months or "").split(","):
+                        tok = tok.strip()
+                        if "|" not in tok:
+                            continue
+                        chat_part, m_part = tok.split("|", 1)
+                        if ":" not in chat_part or not m_part:
+                            continue
+                        ck, cid = chat_part.split(":", 1)
+                        if ck in ("group", "friend") and cid:
+                            cm_map[(ck, cid)].add(m_part)
+
+                    seen_rel = set()
+                    whole_set = set(whole_chats)
+                    target_chats = list(dict.fromkeys(whole_chats + list(cm_map.keys())))
+                    for ck, cid in target_chats:
+                        is_whole_c = (ck, cid) in whole_set
+                        allowed_m = cm_map.get((ck, cid), set())
+                        for h in self.chat_md5s.get((ck, cid), ()):
+                            refs = md5_chats.get(h, set())
+                            sc = len(refs)
+                            uniq = sc == 1
+                            for e in self.by_md5.get(h, ()):
+                                if not is_whole_c and (e["month"] or "未分月") not in allowed_m:
+                                    continue
+                                rel = e["rel"]
+                                if rel in seen_rel:
+                                    continue
+                                seen_rel.add(rel)
+                                yield e, sc, uniq
+                elif kind == "orphan":
+                    for e in self.orphan_files:
+                        yield e, 0, True
+                else:
+                    chat_key = (kind, chat_id)
+                    hashes = self.chat_md5s.get(chat_key, set())
+                    for h in hashes:
+                        refs = md5_chats.get(h, set())
+                        sc = len(refs)
+                        uniq = sc == 1
+                        for e in self.by_md5.get(h, ()):
+                            yield e, sc, uniq
+
+            # Single lightweight pass with zero per-file dict copies
+            for e, sc, uniq in iter_candidates():
+                mk = e["month"] or "未分月"
+                folder = e["folder"]
+                b = e["bytes"]
+
+                if not selected_months or mk in selected_months:
+                    fc = folder_counts[folder]
+                    fc["files"] += 1
+                    fc["bytes"] += b
+
+                if allowed_folders is not None and folder not in allowed_folders:
+                    continue
+
+                ms = m_acc[mk]
+                ms["month"] = mk
+                ms["bytes"] += b
+                ms["files"] += 1
+
+                if selected_months and mk not in selected_months:
+                    continue
+
+                if variant_filter == "ori" and e["variant"] != "ori":
+                    continue
+                if variant_filter == "thumb" and not e["variant"].startswith("thumb"):
+                    continue
+
+                if sc is None:
+                    refs = md5_chats.get(e["md5"]) if (chat_ready and e["md5"]) else None
+                    sc = (len(refs) if refs else 0) if chat_ready else 1
+                    uniq = (sc <= 1) if chat_ready else True
+
+                if variant_filter == "unique" and not uniq:
+                    continue
+                if variant_filter == "shared" and uniq:
+                    continue
+
+                filtered_raw.append((e, sc, uniq))
+
+            month_stats = sorted(m_acc.values(), key=lambda x: (x["month"] != "未分月", x["month"]), reverse=True)
+
+            if sort_by == "newest":
+                filtered_raw.sort(key=lambda t: (-t[0]["mtime"], -t[0]["bytes"]))
+            elif sort_by == "oldest":
+                filtered_raw.sort(key=lambda t: (t[0]["mtime"], -t[0]["bytes"]))
+            else:
+                filtered_raw.sort(key=lambda t: (-t[0]["bytes"], -t[0]["mtime"]))
+
+            total = len(filtered_raw)
+            total_bytes = sum(t[0]["bytes"] for t in filtered_raw)
+            unique_bytes = sum(t[0]["bytes"] for t in filtered_raw if t[2])
+            page_raw = filtered_raw[offset : offset + limit]
+
+            page = []
+            nt_data_root = self.ntqq / "nt_data"
+            for e, sc, uniq in page_raw:
+                item = dict(e)
+                item["shared_count"] = sc
+                item["is_unique"] = uniq
+                if e["media_kind"] == "image":
+                    real_ext, is_anim = sniff_image_format(nt_data_root / e["rel"])
+                    item["real_ext"] = real_ext or e["ext"]
+                    item["is_animated"] = is_anim
+                else:
+                    item["real_ext"] = e["ext"]
+                    item["is_animated"] = False
+                sources, sources_total = self._resolve_sources_unlocked(e["md5"])
+                item["sources"] = sources
+                item["sources_total"] = sources_total
+                page.append(item)
+
+        return {
+            "items": page,
+            "total": total,
+            "total_bytes": total_bytes,
+            "unique_bytes": unique_bytes,
+            "offset": offset,
+            "limit": limit,
+            "months": [m["month"] for m in month_stats],
+            "month_stats": month_stats,
+            "folder_counts": dict(folder_counts),
+        }
+
+    def start_analyze(self, key: str, hmac: str = "HMAC_SHA1") -> dict:
+        with self.lock:
+            if self.analyze_job["running"]:
+                return {"ok": False, "error": "分析任务正在运行中，请稍候。"}
+            if len(key) != 16 or "\x00" in key:
+                return {"ok": False, "error": "请输入准确的 16 位 QQNT 数据库密钥。"}
+            if check_qq_running():
+                return {"ok": False, "error": "检测到 QQ 正在运行，请先右键托盘彻底退出 QQ 再进行分析。"}
+            self.analyze_job = {
+                "running": True,
+                "status": "running",
+                "logs": ["正在验证并解密导出 nt_msg.db、group_info.db、profile_info.db（只读复制，不改动原库）..."],
+                "error": None,
+                "started_at": time.time(),
+                "finished_at": None,
+            }
+
+        def worker():
+            cmd = [
+                sys.executable,
+                "-B",
+                "-X",
+                "utf8",
+                str(SCRIPT_DIR / "plan_by_chat.py"),
+                "--ntqq",
+                str(self.ntqq),
+                "--work",
+                str(self.work),
+                "--sqlcipher",
+                str(self.sqlcipher),
+                "analyze",
+                "--hmac",
+                hmac,
+            ]
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                )
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(key + "\n")
+                proc.stdin.flush()
+                proc.stdin.close()
+                for line in proc.stdout:
+                    clean = line.rstrip("\r\n")
+                    if clean:
+                        with self.lock:
+                            self.analyze_job["logs"].append(clean)
+                rc = proc.wait()
+                if rc != 0:
+                    with self.lock:
+                        self.analyze_job["running"] = False
+                        self.analyze_job["status"] = "failed"
+                        self.analyze_job["error"] = self.analyze_job["logs"][-1] if self.analyze_job["logs"] else "Analyze failed"
+                        self.analyze_job["finished_at"] = time.time()
+                    return
+                with self.lock:
+                    self.analyze_job["logs"].append("导出完成，正在建立内存会话对齐索引...")
+                self.invalidate()
+                self.ensure_chat_index()
+                with self.lock:
+                    self.analyze_job["logs"].append("索引构建完成！")
+                    self.analyze_job["running"] = False
+                    self.analyze_job["status"] = "done"
+                    self.analyze_job["finished_at"] = time.time()
+            except Exception as exc:
+                with self.lock:
+                    self.analyze_job["running"] = False
+                    self.analyze_job["status"] = "failed"
+                    self.analyze_job["error"] = str(exc)
+                    self.analyze_job["finished_at"] = time.time()
+
+        threading.Thread(target=worker, daemon=True).start()
+        return {"ok": True}
+
+    def generate_plan_and_dryrun(self, groups: list[str], friends: list[str], folders: list[str]) -> dict:
+        if check_qq_running():
+            raise ValueError("检测到 QQ 正在运行，生成安全清理计划前请先退出 QQ。")
+        valid_folders = [f for f in folders if f in ALL_FOLDERS]
+        if not valid_folders:
+            raise ValueError("请至少勾选一个媒体类型（Pic / Video / Emoji / Ptt / File）。")
+        if not groups and not friends:
+            raise ValueError("请至少选择一个群聊或好友。")
+
+        base_cmd = [
+            sys.executable,
+            "-B",
+            "-X",
+            "utf8",
+            str(SCRIPT_DIR / "plan_by_chat.py"),
+            "--ntqq",
+            str(self.ntqq),
+            "--work",
+            str(self.work),
+        ]
+        plan_cmd = base_cmd + ["plan", "--folders", ",".join(valid_folders)]
+        for g in groups:
+            plan_cmd.append(f"--group={g}")
+        for f in friends:
+            plan_cmd.append(f"--friend={f}")
+
+        p1 = subprocess.run(plan_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if p1.returncode != 0:
+            raise ValueError((p1.stderr or p1.stdout).strip())
+
+        dry_cmd = base_cmd + ["delete", "--dry-run"]
+        p2 = subprocess.run(dry_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if p2.returncode != 0:
+            raise ValueError((p2.stderr or p2.stdout).strip())
+
+        # Parse protected count from plan stdout
+        protected_md5s = 0
+        m = re.search(r"Protected\s+(\d+)\s+shared", p1.stdout)
+        if m:
+            protected_md5s = int(m.group(1))
+
+        csv_path = self.work / "cleanup-plan.csv"
+        raw_csv = csv_path.read_text(encoding="utf-8-sig")
+        rows = list(csv.DictReader(io.StringIO(raw_csv, newline="")))
+        nt_data = self.ntqq / "nt_data"
+        total_bytes = 0
+        by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
+        sample = []
+        for idx, row in enumerate(rows):
+            b = int(row["bytes"])
+            total_bytes += b
+            p = Path(row["path"])
+            try:
+                rel = p.relative_to(nt_data).as_posix()
+                folder = rel.split("/")[0]
+            except Exception:
+                rel = row["path"]
+                folder = "Other"
+            by_folder[folder]["files"] += 1
+            by_folder[folder]["bytes"] += b
+            if idx < 80:
+                sample.append({
+                    "rel": rel,
+                    "path": row["path"],
+                    "name": p.name,
+                    "folder": folder,
+                    "bytes": b,
+                    "md5": row["md5"],
+                    "is_image": p.suffix.lower() in IMAGE_EXTS,
+                })
+
+        return {
+            "ok": True,
+            "file_count": len(rows),
+            "total_bytes": total_bytes,
+            "protected_shared_md5s": protected_md5s,
+            "by_folder": dict(by_folder),
+            "sample": sample,
+            "csv_path": str(csv_path),
+            "plan_output": p1.stdout.strip(),
+            "dryrun_output": p2.stdout.strip(),
+        }
+
+    def generate_unified_plan(self, items: list[dict], exclude_rels: list[str] | None = None) -> dict:
+        if check_qq_running():
+            raise ValueError("检测到 QQ 正在运行，生成安全清理计划前请先退出 QQ。")
+        if not items:
+            raise ValueError("清理计划为空，请先添加至少一项。")
+
+        self.ensure_disk_index()
+        needs_chat = any(
+            it.get("type") in ("chat", "orphans", "month_chat")
+            for it in items
+        )
+        if needs_chat:
+            self.ensure_chat_index()
+            if not self.chat_ready:
+                raise ValueError("计划包含会话或孤儿项，请先解锁数据库快照。")
+
+        global_excluded: set[str] = {str(r) for r in (exclude_rels or []) if r}
+        all_selected_chats: set[tuple[str, str]] = set()
+        for it in items:
+            if it.get("type") in ("chat", "month_chat") and it.get("kind") in ("group", "friend") and it.get("id"):
+                all_selected_chats.add((str(it["kind"]), str(it["id"])))
+
+        def match_variant(file_variant: str, wanted: str) -> bool:
+            if wanted == "ori":
+                return file_variant == "ori"
+            if wanted == "thumb":
+                return file_variant.startswith("thumb")
+            return True
+
+        seen_rel: set[str] = set()
+        protected_set: set[str] = set()
+        excluded_hits: set[str] = set()
+        manual_shared_count = 0
+        candidates: list[dict] = []
+        has_orphans = False
+        skipped_info: list[str] = []
+
+        with self.lock:
+            by_rel: dict[str, dict] | None = None
+            if any(it.get("type") == "files" for it in items):
+                by_rel = {e["rel"]: e for e in self.all_files}
+
+            for it in items:
+                rtype = it.get("type")
+                item_excluded = global_excluded | {str(r) for r in (it.get("exclude_rels") or []) if r}
+
+                if rtype == "files":
+                    assert by_rel is not None
+                    for rel_raw in it.get("rels") or []:
+                        rel = str(rel_raw)
+                        e = by_rel.get(rel)
+                        if not e or rel in seen_rel:
+                            continue
+                        if self.chat_ready and e["md5"] and len(self.md5_chats.get(e["md5"], ())) > 1:
+                            manual_shared_count += 1
+                        seen_rel.add(rel)
+                        candidates.append(e)
+                    continue
+
+                folders = {f for f in (it.get("folders") or ALL_FOLDERS) if f in ALL_FOLDERS}
+                if not folders:
+                    continue
+                variant = str(it.get("variant") or "all")
+                months = {str(m) for m in (it.get("months") or []) if m and m != "All"}
+
+                if rtype == "chat":
+                    ck, cid = str(it.get("kind", "")), str(it.get("id", ""))
+                    if ck not in ("group", "friend") or not cid:
+                        continue
+                    hashes = self.chat_md5s.get((ck, cid), set())
+                    for h in hashes:
+                        refs = self.md5_chats.get(h, set())
+                        entries = [
+                            e for e in self.by_md5.get(h, ())
+                            if e["folder"] in folders
+                            and (not months or (e["month"] or "未分月") in months)
+                            and match_variant(e["variant"], variant)
+                        ]
+                        if not entries:
+                            continue
+                        if not (refs <= all_selected_chats):
+                            protected_set.add(h)
+                            continue
+                        for e in entries:
+                            if e["rel"] in item_excluded:
+                                excluded_hits.add(e["rel"])
+                                continue
+                            if e["rel"] not in seen_rel:
+                                seen_rel.add(e["rel"])
+                                candidates.append(e)
+
+                elif rtype == "month":
+                    m_target = str(it.get("month") or "")
+                    if not m_target:
+                        continue
+                    for e in self.all_files:
+                        if (e["month"] or "未分月") != m_target:
+                            continue
+                        if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                            continue
+                        if e["rel"] in item_excluded:
+                            excluded_hits.add(e["rel"])
+                            continue
+                        if e["rel"] not in seen_rel:
+                            seen_rel.add(e["rel"])
+                            candidates.append(e)
+
+                elif rtype == "month_chat":
+                    m_target = str(it.get("month") or "")
+                    ck, cid = str(it.get("kind", "")), str(it.get("id", ""))
+                    if not m_target:
+                        continue
+                    if ck == "orphan":
+                        has_orphans = True
+                        for e in self.orphan_files:
+                            if (e["month"] or "未分月") != m_target:
+                                continue
+                            if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                                continue
+                            if e["rel"] in item_excluded:
+                                excluded_hits.add(e["rel"])
+                                continue
+                            if e["rel"] not in seen_rel:
+                                seen_rel.add(e["rel"])
+                                candidates.append(e)
+                    elif ck in ("group", "friend") and cid:
+                        hashes = self.chat_md5s.get((ck, cid), set())
+                        for h in hashes:
+                            refs = self.md5_chats.get(h, set())
+                            entries = [
+                                e for e in self.by_md5.get(h, ())
+                                if (e["month"] or "未分月") == m_target
+                                and e["folder"] in folders
+                                and match_variant(e["variant"], variant)
+                            ]
+                            if not entries:
+                                continue
+                            if not (refs <= all_selected_chats):
+                                protected_set.add(h)
+                                continue
+                            for e in entries:
+                                if e["rel"] in item_excluded:
+                                    excluded_hits.add(e["rel"])
+                                    continue
+                                if e["rel"] not in seen_rel:
+                                    seen_rel.add(e["rel"])
+                                    candidates.append(e)
+
+                elif rtype == "orphans":
+                    has_orphans = True
+                    for e in self.orphan_files:
+                        if e["folder"] not in folders or not match_variant(e["variant"], variant):
+                            continue
+                        if months and (e["month"] or "未分月") not in months:
+                            continue
+                        if e["rel"] in item_excluded:
+                            excluded_hits.add(e["rel"])
+                            continue
+                        if e["rel"] not in seen_rel:
+                            seen_rel.add(e["rel"])
+                            candidates.append(e)
+
+            if has_orphans:
+                snap_file = self.work / "snapshot.json"
+                if snap_file.is_file():
+                    try:
+                        manifest = json.loads(snap_file.read_bytes())
+                        for gid in manifest.get("skipped_groups") or []:
+                            gname = self.group_meta.get(str(gid), "")
+                            skipped_info.append(f"{gname}({gid})" if gname else str(gid))
+                    except Exception:
+                        pass
+
+        nt_data = (self.ntqq / "nt_data").resolve()
+        candidates.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+        rows = []
+        by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
+        sample = []
+        total_bytes = 0
+
+        for item in candidates:
+            full = (nt_data / item["rel"]).resolve()
+            if not full.is_relative_to(nt_data):
+                continue
+            try:
+                info = full.lstat()
+            except OSError:
+                continue
+            if is_reparse(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            size, mtime_ns, dev, ino = file_version(info)
+            rows.append((str(full), size, item["md5"] or "", mtime_ns, dev, ino))
+            total_bytes += size
+            by_folder[item["folder"]]["files"] += 1
+            by_folder[item["folder"]]["bytes"] += size
+            if len(sample) < 80:
+                sample.append({
+                    "rel": item["rel"],
+                    "path": str(full),
+                    "name": item["name"],
+                    "folder": item["folder"],
+                    "bytes": size,
+                    "md5": item["md5"] or "",
+                    "is_image": item["media_kind"] == "image",
+                })
+
+        self.work.mkdir(parents=True, exist_ok=True)
+        contents = csv_bytes(PLAN_HEADER, rows)
+        csv_path = self.work / "cleanup-plan.csv"
+        write_atomic(csv_path, contents)
+        permit = {
+            "mode": "media-filter",
+            "filter_mode": "unified",
+            "digest": hashlib.sha256(contents).hexdigest(),
+            "ntqq": str(self.ntqq),
+            "previewed": True,
+        }
+        write_atomic(self.work / "cleanup-plan.json", json.dumps(permit).encode("utf-8"))
+
+        protected_cnt = len(protected_set)
+        banner = f"统一清理计划预览：合并了 {len(items)} 条计划项（已自动去重）。"
+        if protected_cnt > 0:
+            banner += f" 已自动保护 {protected_cnt:,} 个被未选中会话共用的 MD5 文件。"
+        if excluded_hits:
+            banner += f" 已按单张微调排除保留 {len(excluded_hits):,} 个文件。"
+        if manual_shared_count > 0:
+            banner += f" ⚠️ 注意：你单独勾选的文件中有 {manual_shared_count} 个被多个会话共用，确认删除将一并移除。"
+        banner += " 绝不修改聊天文字数据库。"
+        if skipped_info:
+            banner += f" ⚠️ 孤儿提醒：原库有 {len(skipped_info)} 个群因坏页未导出（{', '.join(skipped_info)}），请确认不需要该群图片后再删除孤儿项。"
+
+        return {
+            "ok": True,
+            "plan_kind": "unified",
+            "file_count": len(rows),
+            "total_bytes": total_bytes,
+            "protected_shared_md5s": protected_cnt,
+            "excluded_count": len(excluded_hits),
+            "skipped_groups": skipped_info,
+            "banner": banner,
+            "by_folder": dict(by_folder),
+            "sample": sample,
+            "csv_path": str(csv_path),
+        }
+
+    def generate_media_filter_plan(
+        self,
+        mode: str,
+        months: list[str],
+        folders: list[str],
+        variant: str = "all",
+        month_chats: list[str] | None = None,
+        chat_kind: str = "",
+        chat_id: str = "",
+    ) -> dict:
+        if check_qq_running():
+            raise ValueError("检测到 QQ 正在运行，生成安全清理计划前请先退出 QQ。")
+        if mode not in ("orphans", "months", "chat_months"):
+            raise ValueError(f"Unsupported filter mode: {mode}")
+        valid_folders = {f for f in folders if f in ALL_FOLDERS}
+        if not valid_folders:
+            raise ValueError("请至少勾选一个媒体类型（Pic / Video / Emoji / Ptt / File）。")
+
+        self.ensure_disk_index()
+        skipped_info = []
+        protected_shared_md5s = 0
+        month_chats = month_chats or []
+        month_set = {m for m in months if m and m != "All"}
+
+        if mode in ("orphans", "chat_months") or month_chats:
+            self.ensure_chat_index()
+            if not self.chat_ready:
+                raise ValueError("请先解锁解密快照，才能执行按会话或孤儿清理。")
+
+        candidates = []
+        if mode == "orphans":
+            snap_file = self.work / "snapshot.json"
+            if snap_file.is_file():
+                try:
+                    manifest = json.loads(snap_file.read_bytes())
+                    for gid in manifest.get("skipped_groups") or []:
+                        gname = self.group_meta.get(str(gid), "")
+                        skipped_info.append(f"{gname}({gid})" if gname else str(gid))
+                except Exception:
+                    pass
+            for item in self.orphan_files:
+                if item["folder"] not in valid_folders:
+                    continue
+                if month_set and (item["month"] or "未分月") not in month_set:
+                    continue
+                if variant == "ori" and item["variant"] != "ori":
+                    continue
+                if variant == "thumb" and not item["variant"].startswith("thumb"):
+                    continue
+                candidates.append(item)
+        elif mode == "chat_months":
+            if chat_kind not in ("group", "friend") or not chat_id:
+                raise ValueError("缺少会话标识。")
+            chat_key = (chat_kind, chat_id)
+            with self.lock:
+                hashes = self.chat_md5s.get(chat_key, set())
+                for h in hashes:
+                    refs = self.md5_chats.get(h, set())
+                    entries = [
+                        e for e in self.by_md5.get(h, ())
+                        if e["folder"] in valid_folders
+                        and (not month_set or (e["month"] or "未分月") in month_set)
+                        and (variant != "ori" or e["variant"] == "ori")
+                        and (variant != "thumb" or e["variant"].startswith("thumb"))
+                    ]
+                    if not entries:
+                        continue
+                    if len(refs) > 1:
+                        protected_shared_md5s += 1
+                        continue
+                    candidates.extend(entries)
+        else:
+            if not month_set and not month_chats:
+                raise ValueError("请至少选择一个月份或月内会话。")
+            mc_by_month: dict[str, set[tuple[str, str]]] = defaultdict(set)
+            selected_chats_all: set[tuple[str, str]] = set()
+            for tok in month_chats:
+                if "|" not in tok:
+                    continue
+                mp, cp = tok.split("|", 1)
+                if ":" not in cp:
+                    continue
+                ck, cid = cp.split(":", 1)
+                mc_by_month[mp].add((ck, cid))
+                if ck in ("group", "friend"):
+                    selected_chats_all.add((ck, cid))
+
+            seen_rel = set()
+            protected_set = set()
+            with self.lock:
+                for item in self.all_files:
+                    if item["folder"] not in valid_folders:
+                        continue
+                    if variant == "ori" and item["variant"] != "ori":
+                        continue
+                    if variant == "thumb" and not item["variant"].startswith("thumb"):
+                        continue
+                    mk = item["month"] or "未分月"
+                    include = False
+                    if mk in month_set:
+                        include = True
+                    elif mk in mc_by_month:
+                        md5 = item["md5"]
+                        refs = self.md5_chats.get(md5) if md5 else None
+                        chosen = mc_by_month[mk]
+                        if ("orphan", "all") in chosen and not refs:
+                            include = True
+                        elif refs and (refs & chosen):
+                            # Protect MD5 if referenced by any chat outside selected chats in that month
+                            if refs <= chosen or refs <= selected_chats_all:
+                                include = True
+                            else:
+                                protected_set.add(md5)
+                    if include and item["rel"] not in seen_rel:
+                        seen_rel.add(item["rel"])
+                        candidates.append(item)
+            protected_shared_md5s = len(protected_set)
+
+        nt_data = (self.ntqq / "nt_data").resolve()
+        rows = []
+        by_folder = defaultdict(lambda: {"files": 0, "bytes": 0})
+        sample = []
+        total_bytes = 0
+
+        candidates.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+
+        for item in candidates:
+            full = (nt_data / item["rel"]).resolve()
+            if not full.is_relative_to(nt_data):
+                continue
+            try:
+                info = full.lstat()
+            except OSError:
+                continue
+            if is_reparse(info) or not stat.S_ISREG(info.st_mode):
+                continue
+            size, mtime_ns, dev, ino = file_version(info)
+            rows.append((str(full), size, item["md5"] or "", mtime_ns, dev, ino))
+            total_bytes += size
+            by_folder[item["folder"]]["files"] += 1
+            by_folder[item["folder"]]["bytes"] += size
+            if len(sample) < 80:
+                sample.append({
+                    "rel": item["rel"],
+                    "path": str(full),
+                    "name": item["name"],
+                    "folder": item["folder"],
+                    "bytes": size,
+                    "md5": item["md5"] or "",
+                    "is_image": item["media_kind"] == "image",
+                })
+
+        self.work.mkdir(parents=True, exist_ok=True)
+        contents = csv_bytes(PLAN_HEADER, rows)
+        csv_path = self.work / "cleanup-plan.csv"
+        write_atomic(csv_path, contents)
+        permit = {
+            "mode": "media-filter",
+            "filter_mode": mode,
+            "digest": hashlib.sha256(contents).hexdigest(),
+            "ntqq": str(self.ntqq),
+            "previewed": True,
+        }
+        write_atomic(self.work / "cleanup-plan.json", json.dumps(permit).encode("utf-8"))
+
+        v_label = {"all": "全部(原图+缩略图)", "ori": "仅原图 Ori", "thumb": "仅缩略图 Thumb"}.get(variant, variant)
+        if mode == "orphans":
+            banner = "孤儿文件清理预览：以下文件均未被已导出的现存聊天记录引用，删除不会改动聊天文字数据库。"
+            if skipped_info:
+                banner += f" ⚠️ 注意：原库中有 {len(skipped_info)} 个群因坏页未能导出（{', '.join(skipped_info)}），若你仍需保留该群历史图片，请谨慎确认。"
+        elif mode == "chat_months":
+            m_label = "、".join(sorted(month_set, reverse=True)[:6]) + (f" 等 {len(month_set)} 个月" if len(month_set) > 6 else "") if month_set else "全部月份"
+            banner = f"按会话+月份清理预览：月份 [{m_label}] · 类型 [{', '.join(sorted(valid_folders))}] · [{v_label}]。已自动跳过 {protected_shared_md5s} 个被其他会话共用的 MD5 文件。"
+        else:
+            parts_desc = []
+            if month_set:
+                parts_desc.append(f"整月 {len(month_set)} 个")
+            if month_chats:
+                parts_desc.append(f"月内子会话 {len(month_chats)} 个")
+            extra = f" 已自动保护 {protected_shared_md5s} 个跨会话共用 MD5。" if protected_shared_md5s else ""
+            banner = f"按月媒体清理预览：{' + '.join(parts_desc)} · 目录 [{', '.join(sorted(valid_folders))}] · [{v_label}]。{extra}只删除磁盘缓存文件，不触碰文字数据库。"
+
+        return {
+            "ok": True,
+            "plan_kind": mode,
+            "file_count": len(rows),
+            "total_bytes": total_bytes,
+            "protected_shared_md5s": protected_shared_md5s,
+            "skipped_groups": skipped_info,
+            "banner": banner,
+            "by_folder": dict(by_folder),
+            "sample": sample,
+            "csv_path": str(csv_path),
+        }
+
+    def apply_plan_delete(self) -> dict:
+        if check_qq_running():
+            raise ValueError("检测到 QQ 正在运行，执行物理删除前必须先彻底退出 QQ。")
+        meta_path = self.work / "cleanup-plan.json"
+        plan_path = self.work / "cleanup-plan.csv"
+        if not meta_path.is_file() or not plan_path.is_file():
+            raise ValueError("未找到待执行的清理计划，请先生成预览。")
+        permit = json.loads(meta_path.read_bytes())
+
+        if permit.get("mode") == "media-filter":
+            raw_plan = plan_path.read_bytes()
+            if permit.get("ntqq") != str(self.ntqq) or permit.get("digest") != hashlib.sha256(raw_plan).hexdigest():
+                raise ValueError("清理计划文件已被修改或目录不匹配，请重新生成预览。")
+            if not permit.get("previewed"):
+                raise ValueError("请先完成 Dry-Run 预览。")
+            rows = list(csv.DictReader(io.StringIO(raw_plan.decode("utf-8-sig"), newline="")))
+            root = (self.ntqq / "nt_data").resolve()
+            targets = []
+            for row in rows:
+                p = Path(row["path"])
+                parts = p.relative_to(root).parts
+                if len(parts) < 2 or ".." in parts or parts[0] not in ALL_FOLDERS:
+                    raise ValueError(f"非法删除路径: {p}")
+                for d in (root, *reversed(p.parents[: len(parts) - 1])):
+                    if is_reparse(d.lstat()):
+                        raise ValueError(f"检测到符号链接/重解析点: {d}")
+                info = p.lstat()
+                ver = [int(row[k]) for k in ("bytes", "mtime_ns", "device", "inode")]
+                if is_reparse(info) or not stat.S_ISREG(info.st_mode) or file_version(info) != ver:
+                    raise ValueError(f"文件自预览后发生变化，已中止: {p}")
+                targets.append((p, ver))
+
+            log_path = self.work / "deleted.csv"
+            deleted_files = 0
+            deleted_bytes = 0
+            with log_path.open("w", encoding="utf-8-sig", newline="") as out:
+                writer = csv.writer(out)
+                writer.writerow(("path", "bytes"))
+                for p, ver in targets:
+                    info = p.lstat()
+                    if is_reparse(info) or not stat.S_ISREG(info.st_mode) or file_version(info) != ver:
+                        raise ValueError(f"文件状态变化，已中止: {p}")
+                    p.unlink()
+                    writer.writerow((str(p), ver[0]))
+                    out.flush()
+                    deleted_files += 1
+                    deleted_bytes += ver[0]
+            self.invalidate()
+            return {
+                "ok": True,
+                "deleted_files": deleted_files,
+                "deleted_bytes": deleted_bytes,
+                "log_path": str(log_path),
+                "output": f"Deleted {deleted_files} files.",
+            }
+
+        cmd = [
+            sys.executable,
+            "-B",
+            "-X",
+            "utf8",
+            str(SCRIPT_DIR / "plan_by_chat.py"),
+            "--ntqq",
+            str(self.ntqq),
+            "--work",
+            str(self.work),
+            "delete",
+            "--apply",
+        ]
+        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res.returncode != 0:
+            raise ValueError((res.stderr or res.stdout).strip())
+        self.invalidate()
+        log_path = self.work / "deleted.csv"
+        deleted_files = 0
+        deleted_bytes = 0
+        if log_path.is_file():
+            with log_path.open("r", encoding="utf-8-sig", newline="") as f:
+                for row in csv.DictReader(f):
+                    deleted_files += 1
+                    deleted_bytes += int(row["bytes"])
+        return {
+            "ok": True,
+            "deleted_files": deleted_files,
+            "deleted_bytes": deleted_bytes,
+            "log_path": str(log_path),
+            "output": res.stdout.strip(),
+        }
+
+
+class _ThumbCache:
+    """Bounded thread-safe LRU cache for thumbnails and decoded audio."""
+
+    def __init__(self, max_items: int = 800, max_bytes: int = 48 * 1024 * 1024, max_item_bytes: int | None = None):
+        self.max_items = max_items
+        self.max_bytes = max_bytes
+        self.max_item_bytes = max_item_bytes if max_item_bytes is not None else max_bytes // 4
+        self._lock = threading.Lock()
+        self._data: OrderedDict[tuple, tuple] = OrderedDict()
+        self._total_bytes = 0
+
+    def get(self, key: tuple):
+        with self._lock:
+            val = self._data.get(key)
+            if val is not None:
+                self._data.move_to_end(key)
+            return val
+
+    def put(self, key: tuple, value: tuple):
+        size = len(value[1])
+        if size > self.max_item_bytes:
+            return
+        with self._lock:
+            old = self._data.pop(key, None)
+            if old is not None:
+                self._total_bytes -= len(old[1])
+            self._data[key] = value
+            self._total_bytes += size
+            while len(self._data) > self.max_items or self._total_bytes > self.max_bytes:
+                _, evicted = self._data.popitem(last=False)
+                self._total_bytes -= len(evicted[1])
+
+
+def _encode_pil_jpeg(im, max_dim: int = 360, quality: int = 80) -> bytes:
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGB", rgba.size, (28, 28, 32))
+        bg.paste(rgba, mask=rgba.split()[-1])
+        im = bg
+    elif im.mode != "RGB":
+        im = im.convert("RGB")
+    resample = getattr(getattr(Image, "Resampling", Image), "LANCZOS", Image.BICUBIC)
+    im.thumbnail((max_dim, max_dim), resample)
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=quality, optimize=True)
+    return buf.getvalue()
+
+
+def build_image_thumbnail(candidate: Path, info: os.stat_result, cache: _ThumbCache) -> tuple[str, bytes] | None:
+    """Return (content_type, jpeg_bytes) for large/animated images, or None to serve raw."""
+    if not HAS_PIL:
+        return None
+    ext = candidate.suffix.lower()
+    if ext not in IMAGE_EXTS:
+        return None
+    # Small static images are already fast to serve directly
+    if ext != ".gif" and info.st_size <= 140 * 1024:
+        return None
+
+    key = ("img", str(candidate), info.st_size, info.st_mtime_ns)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    try:
+        with Image.open(candidate) as im:
+            if getattr(im, "is_animated", False):
+                im.seek(0)
+            im.load()
+            try:
+                im = ImageOps.exif_transpose(im)
+            except Exception:
+                pass
+            if im.width <= 380 and im.height <= 380 and ext != ".gif" and info.st_size <= 220 * 1024:
+                return None
+            out = ("image/jpeg", _encode_pil_jpeg(im, 360, 80))
+            cache.put(key, out)
+            return out
+    except Exception:
+        return None
+
+
+def _find_video_sibling_thumb(candidate: Path, nt_data_root: Path) -> Path | None:
+    """Locate QQNT's pre-generated Video/<month>/Thumb/<md5>_0.png cover if present."""
+    thumb_dir = candidate.parent.parent / "Thumb"
+    if not thumb_dir.is_dir():
+        return None
+    stem = candidate.stem
+    for name in (f"{stem}_0.png", f"{stem}_0.jpg", f"{stem}.png", f"{stem}.jpg", f"{stem}_0.webp"):
+        p = thumb_dir / name
+        try:
+            resolved = p.resolve(strict=True)
+            if not resolved.is_relative_to(nt_data_root):
+                continue
+            st = resolved.lstat()
+            if not is_reparse(st) and stat.S_ISREG(st.st_mode) and st.st_size > 0:
+                return resolved
+        except OSError:
+            continue
+    return None
+
+
+def build_video_thumbnail(
+    candidate: Path,
+    nt_data_root: Path,
+    info: os.stat_result,
+    cache: _ThumbCache,
+) -> tuple[str, bytes] | None:
+    """Return (content_type, jpeg_bytes) cover image for a video file."""
+    key = ("vid", str(candidate), info.st_size, info.st_mtime_ns)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    # 1. Fast path: QQNT already stores Video/<month>/Thumb/<md5>_0.png next to Ori/<md5>.mp4
+    sibling = _find_video_sibling_thumb(candidate, nt_data_root)
+    if sibling is not None:
+        try:
+            if HAS_PIL:
+                with Image.open(sibling) as im:
+                    im.load()
+                    out = ("image/jpeg", _encode_pil_jpeg(im, 420, 82))
+            else:
+                ctype = mimetypes.guess_type(sibling.name)[0] or "image/png"
+                out = (ctype, sibling.read_bytes())
+            cache.put(key, out)
+            return out
+        except Exception:
+            pass
+
+    # 2. Fallback: extract first frame with OpenCV
+    if HAS_CV2:
+        cap = None
+        try:
+            cap = cv2.VideoCapture(str(candidate))
+            if cap.isOpened():
+                total_frames = cap.get(cv2.CAP_PROP_FRAME_COUNT)
+                if total_frames and total_frames > 15:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, min(10, int(total_frames * 0.1)))
+                ok, frame = cap.read()
+                if not ok or frame is None:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+                    ok, frame = cap.read()
+                if ok and frame is not None:
+                    h, w = frame.shape[:2]
+                    scale = min(1.0, 420.0 / max(w, h, 1))
+                    if scale < 1.0:
+                        frame = cv2.resize(frame, (max(1, int(w * scale)), max(1, int(h * scale))), interpolation=cv2.INTER_AREA)
+                    enc_ok, buf = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 82])
+                    if enc_ok:
+                        out = ("image/jpeg", buf.tobytes())
+                        cache.put(key, out)
+                        return out
+        except Exception:
+            pass
+        finally:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
+
+    # 3. Fallback: extract first frame with ffmpeg
+    if FFMPEG_BIN:
+        try:
+            res = subprocess.run(
+                [
+                    FFMPEG_BIN,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-ss",
+                    "00:00:00.2",
+                    "-i",
+                    str(candidate),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale='min(420,iw)':-2",
+                    "-f",
+                    "image2pipe",
+                    "-vcodec",
+                    "mjpeg",
+                    "-",
+                ],
+                capture_output=True,
+                timeout=6,
+            )
+            if res.returncode == 0 and res.stdout:
+                out = ("image/jpeg", res.stdout)
+                cache.put(key, out)
+                return out
+        except Exception:
+            pass
+
+    return None
+
+
+def transcode_audio_for_browser(
+    candidate: Path,
+    info: os.stat_result,
+    cache: _ThumbCache,
+) -> tuple[str, bytes, str, str]:
+    """Decode QQNT SILK v3 / AMR / disguised audio into browser-playable bytes.
+
+    Returns (content_type, data_bytes, format_label, download_ext).
+    """
+    if info.st_size == 0:
+        raise ValueError("该音频文件为空（0 字节），无法播放。")
+
+    key = ("aud", str(candidate), info.st_size, info.st_mtime_ns)
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+
+    raw = candidate.read_bytes()
+    head = raw[:32]
+
+    # 1. Tencent SILK v3 (handles \x02#!SILK_V3, \x03#!SILK_V3, or bare #!SILK_V3)
+    silk_idx = head.find(b"#!SILK_V3")
+    if 0 <= silk_idx <= 4:
+        if not HAS_PYSILK:
+            raise ValueError("缺少 SILK v3 解码库（pysilk-mod），无法在浏览器中解码该 QQ 语音。")
+        silk_payload = b"\x02" + raw[silk_idx:]
+        try:
+            wav_bytes = pysilk.decode(silk_payload, to_wav=True, sample_rate=24000)
+        except Exception as exc:
+            raise ValueError(f"SILK v3 语音解码失败：{exc}") from exc
+        out = ("audio/wav", wav_bytes, "SILK v3 → WAV", ".wav")
+        cache.put(key, out)
+        return out
+
+    # 2. Native browser audio formats (even when stored with .amr extension by QQ)
+    if head.startswith(b"RIFF") and head[8:12] == b"WAVE":
+        out = ("audio/wav", raw, "WAV", ".wav")
+        cache.put(key, out)
+        return out
+    if head.startswith(b"ID3") or (len(head) >= 2 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0):
+        out = ("audio/mpeg", raw, "MP3", ".mp3")
+        cache.put(key, out)
+        return out
+    if head.startswith(b"OggS"):
+        out = ("audio/ogg", raw, "OGG", ".ogg")
+        cache.put(key, out)
+        return out
+    if len(head) >= 8 and head[4:8] == b"ftyp":
+        out = ("audio/mp4", raw, "M4A", ".m4a")
+        cache.put(key, out)
+        return out
+    if head.startswith(b"fLaC"):
+        out = ("audio/flac", raw, "FLAC", ".flac")
+        cache.put(key, out)
+        return out
+
+    # 3. Standard AMR-NB / AMR-WB or other formats -> transcode to WAV via ffmpeg
+    if FFMPEG_BIN:
+        try:
+            res = subprocess.run(
+                [
+                    FFMPEG_BIN,
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    str(candidate),
+                    "-f",
+                    "wav",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "24000",
+                    "pipe:1",
+                ],
+                capture_output=True,
+                timeout=15,
+            )
+            if res.returncode == 0 and res.stdout:
+                label = "AMR → WAV" if head.startswith(b"#!AMR") else "转码 → WAV"
+                out = ("audio/wav", res.stdout, label, ".wav")
+                cache.put(key, out)
+                return out
+        except Exception:
+            pass
+
+    ext = candidate.suffix.lower()
+    ctype = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+    if ext in (".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus"):
+        return (ctype, raw, ext.lstrip(".").upper(), ext)
+    raise ValueError("不支持或已损坏的音频编码格式，无法在浏览器中直接播放。")
+
+
+class _ThreadedHTTPServer(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def _safe_is_reparse(path: Path) -> bool:
+    try:
+        return is_reparse(path.lstat())
+    except OSError:
+        return True
+
+
+def make_handler(state: MediaState, csrf_token: str):
+    nt_data_root = (state.ntqq / "nt_data").resolve()
+    thumb_cache = _ThumbCache(max_items=900, max_bytes=48 * 1024 * 1024)
+    audio_cache = _ThumbCache(max_items=60, max_bytes=64 * 1024 * 1024, max_item_bytes=32 * 1024 * 1024)
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        timeout = 15
+
+        def setup(self):
+            super().setup()
+            try:
+                self.connection.settimeout(15.0)
+            except Exception:
+                pass
+
+        def handle_one_request(self):
+            try:
+                super().handle_one_request()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+                self.close_connection = True
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _write_safe(self, data: bytes) -> bool:
+            try:
+                self.wfile.write(data)
+                return True
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+                self.close_connection = True
+                return False
+
+        def _send_json(self, code: int, payload: dict):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self._write_safe(body)
+
+        def _send_bytes(self, code: int, content_type: str, body: bytes, cache: str = "no-store"):
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            self._write_safe(body)
+
+        def _verify_csrf(self) -> bool:
+            token = self.headers.get("X-CSRF-Token", "")
+            origin = self.headers.get("Origin", "")
+            if origin and not (origin.startswith("http://127.0.0.1:") or origin.startswith("http://localhost:")):
+                return False
+            return secrets.compare_digest(token, csrf_token)
+
+        def _read_json(self) -> dict:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 2 * 1024 * 1024:
+                return {}
+            raw = self.rfile.read(length)
+            return json.loads(raw.decode("utf-8"))
+
+        def do_GET(self):
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            if path == "/" or path == "/index.html":
+                html = (WEB_DIR / "index.html").read_text(encoding="utf-8")
+                html = html.replace("__CSRF_TOKEN__", csrf_token)
+                self._send_bytes(200, "text/html; charset=utf-8", html.encode("utf-8"))
+                return
+
+            if path in ("/assets/style.css", "/assets/app.js"):
+                fname = path.split("/")[-1]
+                ctype = "text/css; charset=utf-8" if fname.endswith(".css") else "application/javascript; charset=utf-8"
+                data = (WEB_DIR / fname).read_bytes()
+                self._send_bytes(200, ctype, data, cache="no-cache")
+                return
+
+            if path == "/api/index-progress":
+                prog = state.get_progress()
+                if prog["phase"] == "idle":
+                    state.start_warmup_async()
+                    prog = state.get_progress()
+                self._send_json(200, prog)
+                return
+
+            if path == "/api/status":
+                snap = state.get_snapshot_info()
+                with state.lock:
+                    job = dict(state.analyze_job)
+                    job["logs"] = list(state.analyze_job["logs"][-40:])
+                self._send_json(200, {
+                    "qq_running": check_qq_running(),
+                    "ntqq": str(state.ntqq),
+                    "work": str(state.work),
+                    "disk_ready": state.disk_ready,
+                    "chat_ready": state.chat_ready,
+                    "snapshot": snap,
+                    "analyze_job": job,
+                    "index_progress": state.get_progress(),
+                    "capabilities": {
+                        "pil": HAS_PIL,
+                        "cv2": HAS_CV2,
+                        "pysilk": HAS_PYSILK,
+                        "ffmpeg": bool(FFMPEG_BIN),
+                    },
+                })
+                return
+
+            if path == "/api/overview":
+                try:
+                    data = state.get_overview()
+                    data["qq_running"] = check_qq_running()
+                    self._send_json(200, data)
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/chats":
+                mode = qs.get("mode", ["groups"])[0]
+                folders_raw = qs.get("folders", [",".join(ALL_FOLDERS)])[0]
+                folders = {x.strip() for x in folders_raw.split(",") if x.strip() in ALL_FOLDERS} or set(ALL_FOLDERS)
+                query = qs.get("q", [""])[0]
+                sort_by = qs.get("sort", ["bytes"])[0]
+                rows = state.get_chats(mode, folders, query, sort_by)
+                self._send_json(200, {"chats": rows, "total": len(rows)})
+                return
+
+            if path == "/api/month-chats":
+                month = qs.get("month", [""])[0]
+                folders_raw = qs.get("folders", [",".join(ALL_FOLDERS)])[0]
+                folders = {x.strip() for x in folders_raw.split(",") if x.strip() in ALL_FOLDERS} or set(ALL_FOLDERS)
+                rows = state.get_month_chats(month, folders)
+                self._send_json(200, {"month": month, "chats": rows, "total": len(rows)})
+                return
+
+            if path == "/api/chat-months":
+                kind = qs.get("kind", ["group"])[0]
+                chat_id = qs.get("id", [""])[0]
+                folders_raw = qs.get("folders", [",".join(ALL_FOLDERS)])[0]
+                folders = {x.strip() for x in folders_raw.split(",") if x.strip() in ALL_FOLDERS} or set(ALL_FOLDERS)
+                rows = state.get_chat_months(kind, chat_id, folders)
+                self._send_json(200, {"kind": kind, "id": chat_id, "months": rows, "total": len(rows)})
+                return
+
+            if path == "/api/chat-media":
+                kind = qs.get("kind", ["disk"])[0]
+                chat_id = qs.get("id", [""])[0]
+                folder_filter = qs.get("folder", ["All"])[0]
+                month_filter = qs.get("month", ["All"])[0]
+                month_chats = qs.get("month_chats", [""])[0]
+                chats_param = qs.get("chats", [""])[0]
+                chat_months_param = qs.get("chat_months", [""])[0]
+                variant_filter = qs.get("variant", ["all"])[0]
+                sort_by = qs.get("sort", ["size"])[0]
+                offset = max(0, int(qs.get("offset", ["0"])[0]))
+                limit = min(200, max(1, int(qs.get("limit", ["60"])[0])))
+                res = state.get_media(
+                    kind, chat_id, folder_filter, month_filter, variant_filter, sort_by, offset, limit,
+                    month_chats=month_chats, chats=chats_param, chat_months=chat_months_param,
+                )
+                self._send_json(200, res)
+                return
+
+            if path == "/api/media":
+                rel = qs.get("rel", [""])[0]
+                want_thumb = qs.get("thumb", ["0"])[0] == "1"
+                self._serve_media(rel, thumb=want_thumb)
+                return
+
+            if path == "/api/audio":
+                rel = qs.get("rel", [""])[0]
+                download = qs.get("download", ["0"])[0] == "1"
+                self._serve_audio(rel, download=download)
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def do_POST(self):
+            if not self._verify_csrf():
+                self._send_json(403, {"error": "Invalid CSRF token or Origin"})
+                return
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+            try:
+                body = self._read_json()
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON: {exc}"})
+                return
+
+            if path == "/api/refresh":
+                state.invalidate()
+                if body.get("async"):
+                    state.start_warmup_async()
+                    self._send_json(200, {"ok": True, "index_progress": state.get_progress()})
+                    return
+                data = state.get_overview()
+                data["qq_running"] = check_qq_running()
+                self._send_json(200, data)
+                return
+
+            if path == "/api/analyze":
+                key = str(body.get("key", "")).strip()
+                hmac = str(body.get("hmac", "AUTO"))
+                if hmac not in ("AUTO", "HMAC_SHA1", "HMAC_SHA256", "HMAC_SHA512"):
+                    hmac = "AUTO"
+                res = state.start_analyze(key, hmac)
+                self._send_json(200 if res.get("ok") else 400, res)
+                return
+
+            if path == "/api/plan":
+                try:
+                    groups = [str(x) for x in body.get("groups", [])]
+                    friends = [str(x) for x in body.get("friends", [])]
+                    folders = [str(x) for x in body.get("folders", list(ALL_FOLDERS))]
+                    res = state.generate_plan_and_dryrun(groups, friends, folders)
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plan-unified":
+                try:
+                    items = body.get("items", [])
+                    exclude_rels = body.get("exclude_rels", [])
+                    if not isinstance(items, list):
+                        raise ValueError("items must be a list")
+                    res = state.generate_unified_plan(items, exclude_rels=exclude_rels if isinstance(exclude_rels, list) else [])
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/plan-media":
+                try:
+                    mode = str(body.get("mode", ""))
+                    months = [str(x) for x in body.get("months", [])]
+                    month_chats = [str(x) for x in body.get("month_chats", [])]
+                    folders = [str(x) for x in body.get("folders", list(ALL_FOLDERS))]
+                    variant = str(body.get("variant", "all"))
+                    chat_kind = str(body.get("chat_kind", ""))
+                    chat_id = str(body.get("chat_id", ""))
+                    res = state.generate_media_filter_plan(
+                        mode, months, folders, variant,
+                        month_chats=month_chats, chat_kind=chat_kind, chat_id=chat_id,
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            if path == "/api/delete":
+                if body.get("confirm") is not True:
+                    self._send_json(400, {"ok": False, "error": "Missing explicit confirmation."})
+                    return
+                try:
+                    res = state.apply_plan_delete()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            self._send_json(404, {"error": "Not found"})
+
+        def _resolve_media_file(self, rel: str) -> tuple[Path, os.stat_result] | None:
+            if not rel or ".." in Path(rel).parts:
+                self._send_json(400, {"error": "Invalid path"})
+                return None
+            try:
+                candidate = (nt_data_root / rel).resolve(strict=True)
+            except FileNotFoundError:
+                self._send_json(404, {"error": "File not found"})
+                return None
+            if not candidate.is_relative_to(nt_data_root):
+                self._send_json(403, {"error": "Path outside nt_data"})
+                return None
+            try:
+                info = candidate.lstat()
+            except OSError:
+                self._send_json(404, {"error": "Unavailable"})
+                return None
+            if is_reparse(info) or not stat.S_ISREG(info.st_mode):
+                self._send_json(403, {"error": "Not a regular file"})
+                return None
+            return candidate, info
+
+        def _parse_range(self, range_header: str, total_size: int, max_open_chunk: int | None = None) -> tuple[int, int] | None:
+            spec = range_header[6:].split(",")[0].strip()
+            start_s, _, end_s = spec.partition("-")
+            try:
+                if not start_s and end_s:
+                    suffix = int(end_s)
+                    if suffix <= 0:
+                        return None
+                    start = max(0, total_size - suffix)
+                    end = total_size - 1
+                else:
+                    start = int(start_s) if start_s else 0
+                    if end_s:
+                        end = min(int(end_s), total_size - 1)
+                    elif max_open_chunk and total_size - start > max_open_chunk:
+                        end = start + max_open_chunk - 1
+                    else:
+                        end = total_size - 1
+            except ValueError:
+                return None
+            if start < 0 or start > end or start >= total_size:
+                return None
+            return start, end
+
+        def _serve_audio(self, rel: str, download: bool = False):
+            resolved = self._resolve_media_file(rel)
+            if resolved is None:
+                return
+            candidate, info = resolved
+            try:
+                ctype, audio_bytes, fmt_label, dl_ext = transcode_audio_for_browser(candidate, info, audio_cache)
+            except ValueError as exc:
+                self._send_json(422, {"error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(500, {"error": f"音频解码失败：{exc}"})
+                return
+
+            total_size = len(audio_bytes)
+            range_header = self.headers.get("Range")
+            extra_headers = [
+                ("X-Audio-Format", fmt_label.encode("ascii", "ignore").decode("ascii") or "WAV"),
+                ("Accept-Ranges", "bytes"),
+            ]
+            if download:
+                dl_name = f"{candidate.stem}{dl_ext}"
+                extra_headers.append(("Content-Disposition", f'attachment; filename="{dl_name}"'))
+
+            if range_header and range_header.startswith("bytes="):
+                rng = self._parse_range(range_header, total_size)
+                if rng is None:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{total_size}")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.end_headers()
+                    return
+                start, end = rng
+                chunk = audio_bytes[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Type", ctype)
+                for hk, hv in extra_headers:
+                    self.send_header(hk, hv)
+                self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
+                self.send_header("Content-Length", str(len(chunk)))
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.end_headers()
+                self._write_safe(chunk)
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
+            self.send_header("Content-Length", str(total_size))
+            self.send_header("Cache-Control", "private, max-age=3600")
+            self.end_headers()
+            self._write_safe(audio_bytes)
+
+        def _serve_media(self, rel: str, thumb: bool = False):
+            resolved = self._resolve_media_file(rel)
+            if resolved is None:
+                return
+            candidate, info = resolved
+
+            if thumb:
+                ext = candidate.suffix.lower()
+                if ext in VIDEO_EXTS:
+                    thumb_res = build_video_thumbnail(candidate, nt_data_root, info, thumb_cache)
+                    if thumb_res is not None:
+                        t_ctype, t_bytes = thumb_res
+                        self.send_response(200)
+                        self.send_header("Content-Type", t_ctype)
+                        self.send_header("Content-Length", str(len(t_bytes)))
+                        self.send_header("Cache-Control", "private, max-age=86400")
+                        self.end_headers()
+                        self._write_safe(t_bytes)
+                        return
+                    self._send_json(404, {"error": "Video thumbnail unavailable"})
+                    return
+
+                thumb_res = build_image_thumbnail(candidate, info, thumb_cache)
+                if thumb_res is not None:
+                    t_ctype, t_bytes = thumb_res
+                    self.send_response(200)
+                    self.send_header("Content-Type", t_ctype)
+                    self.send_header("Content-Length", str(len(t_bytes)))
+                    self.send_header("Cache-Control", "private, max-age=86400")
+                    self.end_headers()
+                    self._write_safe(t_bytes)
+                    return
+
+            ctype = mimetypes.guess_type(candidate.name)[0] or "application/octet-stream"
+            if candidate.suffix.lower() in IMAGE_EXTS:
+                real_ext, _ = sniff_image_format(candidate)
+                if real_ext:
+                    ctype = mimetypes.guess_type("x" + real_ext)[0] or ctype
+            file_size = info.st_size
+            range_header = self.headers.get("Range")
+
+            if range_header and range_header.startswith("bytes="):
+                # Cap open-ended Range chunks to 2 MB so video requests finish fast and never starve the HTTP/1.1 pool
+                rng = self._parse_range(range_header, file_size, max_open_chunk=2 * 1024 * 1024)
+                if rng is None:
+                    self.send_response(416)
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Connection", "close")
+                    self.close_connection = True
+                    self.end_headers()
+                    return
+                start, end = rng
+                length = end - start + 1
+                self.send_response(206)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.send_header("Connection", "close")
+                self.close_connection = True
+                self.end_headers()
+                with candidate.open("rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(256 * 1024, remaining))
+                        if not chunk:
+                            break
+                        if not self._write_safe(chunk):
+                            break
+                        remaining -= len(chunk)
+                return
+
+            close_after = file_size > 512 * 1024
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(file_size))
+            self.send_header("Cache-Control", "private, max-age=86400")
+            if close_after:
+                self.send_header("Connection", "close")
+                self.close_connection = True
+            self.end_headers()
+            with candidate.open("rb") as f:
+                while True:
+                    chunk = f.read(256 * 1024)
+                    if not chunk:
+                        break
+                    if not self._write_safe(chunk):
+                        break
+
+    return Handler
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ntqq", type=Path, required=True)
+    parser.add_argument("--work", type=Path, required=True)
+    parser.add_argument("--sqlcipher", type=Path, required=True)
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--no-browser", action="store_true")
+    args = parser.parse_args()
+
+    if args.host not in ("127.0.0.1", "localhost"):
+        raise SystemExit("For safety, web_ui only binds to 127.0.0.1.")
+
+    state = MediaState(args.ntqq, args.work, args.sqlcipher)
+    csrf_token = secrets.token_urlsafe(24)
+    server = _ThreadedHTTPServer((args.host, args.port), make_handler(state, csrf_token))
+    actual_port = server.server_address[1]
+    url = f"http://{args.host}:{actual_port}/"
+    print(f"QQNT Media Studio listening on {url}", flush=True)
+    print(f"NTQQ data : {state.ntqq}", flush=True)
+    print(f"Work dir  : {state.work}", flush=True)
+    print("Press Ctrl+C to stop.", flush=True)
+
+    # Warm disk + chat index in background with live progress reporting
+    state.start_warmup_async()
+
+    if not args.no_browser:
+        threading.Timer(0.5, lambda: webbrowser.open(url)).start()
+
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nShutting down...")
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

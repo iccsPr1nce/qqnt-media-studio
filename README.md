@@ -1,122 +1,130 @@
-# qq-nt-chat-media-cleanup
+# QQNT Media Studio (`qq-nt-chat-media-cleanup`)
 
-统计 Windows 版 QQ NT 本地聊天媒体的磁盘占用：按**群**或**好友**列出空间排行，并可以只清理媒体缓存（图片 / 视频 / 表情 / 语音），**不删除聊天文字记录**。
+面向 Windows 版 **QQ NT** 的本地聊天媒体可视化空间分析与安全清理工具（提供 **本地 Web 控制台** 与 **命令行 CLI**）。
+支持按 **群聊 / 好友 / 月份 / 孤儿文件** 精确查看媒体占用与预览图/视频/动图/语音，并只删除选定的本地媒体缓存，**绝不修改或删除聊天文字数据库**。
 
-> ⚠️ **使用范围**
+> 基于开源项目 [Arymodu/qq-nt-chat-media-cleanup](https://github.com/Arymodu/qq-nt-chat-media-cleanup)（MIT License）二次开发增强。
+
+> ⚠️ **使用范围与声明**
 >
-> 本项目仅用于统计和清理**你本人电脑上**的 QQ 本地媒体缓存，不涉及登录、云端数据或他人账号。
-> 读取本地数据库需要先获得解密密钥，**本项目不提供、也不分发密钥提取工具或任何 QQ 二进制文件**；如需了解，请自行查阅第三方上游项目并自行评估风险。
-> 使用前请确认是否符合 QQ 用户协议及当地法律；因使用本工具导致的封号、数据损坏或丢失等后果由使用者自行承担。
-> **禁止商用，禁止用于他人数据。**
+> - 本项目仅用于统计和清理**你本人电脑上**的 QQ 本地媒体缓存，不涉及登录、云端数据或他人账号。
+> - 按群/好友归属对齐需要先解密本地数据库。**本项目不提供、也不分发密钥提取工具或任何 QQ 二进制文件**；如需了解，请阅读 [docs/decryption.md](docs/decryption.md) 并自行评估风险。
+> - 不解密数据库也可以直接使用**「按月浏览」**模式预览和清理本地媒体目录。
+> - 因使用本工具导致的任何数据丢失或账号风险由使用者自行承担，**删除前请务必查看 Dry-Run 预览清单**。
 
-## 它能做什么
+---
 
-QQ NT 把聊天记录存在 `nt_qq\nt_db\nt_msg.db`（加密，带 1024 字节私有头），把媒体文件按 **MD5 命名**存在 `nt_qq\nt_data\{Pic,Video,Emoji,Ptt,File}\`。
+## 核心功能
 
-本工具在**已经拿到明文数据库**的前提下：
+- **纯本地 Web 可视化控制台（仅监听 `127.0.0.1`）**
+  - **统一的三维树形视图**：**群聊（会话 → 月份）**、**好友（会话 → 月份）**、**按月浏览（月份 → 会话）**，以及 **孤儿未引用媒体**。
+  - **「蓝看 · 红删」双色体系**：蓝色复选框仅用于多选联合筛选浏览；所有删除与清理计划控件统一为红色，支持树形父子联动、反选，以及**每张卡片左上角单张勾选/取消微调**（支持 `Shift` 连选与灯箱 `Space` 快捷勾选）。
+  - **完整媒体预览能力**：
+    - 大图自动生成 JPEG 缩略图缓存，灯箱查看无损原图；
+    - 真实格式魔数识别（自动识别 QQ 存为 `.jpg`/`.png` 后缀的 `GIF89a` 动图）；
+    - 视频自动加载封面并支持同屏错峰预览，**视频/动图自动播放方式与体积上限均可在右上角「预览设置」自定义**；
+    - 内置 **QQ SILK v3（`.amr`）语音实时解码播放**（支持进度条拖动及导出 WAV）。
+  - **实时初始化进度条**：启动与刷新时实时显示本地目录扫描进度与聊天记录对齐进度。
+  - **多重安全保护**：
+    - 清理指定群/好友时，自动保护被其他未选中会话共用的 MD5 媒体文件；
+    - 强制 **Dry-Run 预览 → 二次确认** 流程，校验文件元数据防误删，并写入 `deleted.csv` 审计日志；
+    - 实时检测 `QQ.exe` 运行状态，防止 QQ 运行时操作引起冲突。
 
-1. 从每条消息的 protobuf 里提取 32 位 MD5；
-2. 与磁盘上的媒体文件按文件名匹配；
-3. 汇总出每个群 / 每个好友的媒体占用；
-4. 可选：找出「没有任何现存消息引用」的孤儿媒体（通常是已删除聊天留下的），生成删除清单；
-5. 删除时只删文件、不碰数据库，并留下 path+size 日志。
+---
 
-## 前置条件
+## 一键安装与启动（Windows）
 
-- Windows 10/11，Python 3.9+
-- **一个已解密的 `nt_msg.db`**：本工具不负责获取密钥。数据库是 SQLCipher 加密的，需要先去掉 1024 字节私有头并用 passphrase 导出明文。相关方法的说明见 [docs/decryption.md](docs/decryption.md)，请自行判断是否适合你、并自行承担风险。
-- sqlcipher CLI（脚本可自动下载）
+### 环境要求
+- Windows 10 / 11
+- Python 3.9+（推荐 Python 3.12，安装时勾选 *Add python.exe to PATH*）
 
-## 快速开始
+### 方式一：双击一键启动（最简单）
+1. 下载或克隆本仓库到本地普通路径（如 `D:\tools\qq-nt-chat-media-cleanup`，避免放在含中文或 `ADMINI~1` 短路径的 `%TEMP%` 目录）。
+2. 直接双击 **`start_web.bat`**：
+   - 首次运行会自动创建 `.venv` 虚拟环境、安装 `Pillow` 与 `pysilk-mod`，并自动从 MSYS2 下载 `sqlcipher.exe`；
+   - 自动探测本机 `Tencent Files\<你的QQ号>\nt_qq` 目录（也可手动输入，配置保存在已被 `.gitignore` 忽略的 `local.config.json` 中）；
+   - 自动打开浏览器访问 `http://127.0.0.1:8765`。
 
+### 方式二：PowerShell 命令行
 ```powershell
-# 1. 准备 sqlcipher CLI 及其依赖 DLL
-python scripts\fetch_sqlcipher.py --dest C:\tools\sqlcipher
+# 1. 一键安装虚拟环境、Python 依赖与 SQLCipher CLI（国内网络可加 -Mirror 使用清华镜像）
+.\setup.ps1 -Mirror
 
-# 2. 统计群聊（把 --clean 指向已解密的数据库文件）
-python scripts\qq_db.py usage --mode groups `
-  --ntqq "D:\...\nt_qq" --db work\nt_msg.clean.db `
-  --sqlcipher C:\tools\sqlcipher\bin\sqlcipher.exe `
-  --group-info work\group_info.plain.db --out work\groups.json
+# 2. 启动本地 Web 控制台
+.\run_local.ps1 -Action Web
 
-# 3. 统计好友
-python scripts\qq_db.py usage --mode friends `
-  --ntqq "D:\...\nt_qq" --db work\nt_msg.clean.db `
-  --sqlcipher C:\tools\sqlcipher\bin\sqlcipher.exe `
-  --profile-db work\profile_info.plain.db --out work\friends.json
-
-# 4. 找孤儿文件（可选）
-python scripts\qq_db.py orphans --ntqq "D:\...\nt_qq" --db work\nt_msg.clean.db `
-  --sqlcipher C:\tools\sqlcipher\bin\sqlcipher.exe --out work\orphans.csv
-
-# 5. 先干跑，再删
-python scripts\qq_db.py delete --plan work\orphans.csv --log work\deleted.csv --dry-run
-python scripts\qq_db.py delete --plan work\orphans.csv --log work\deleted.csv
+# 如需显式指定 QQ 数据目录和工作目录：
+.\run_local.ps1 -Action Web -Ntqq "D:\Tencent Files\<你的QQ号>\nt_qq" -Work "D:\qq-work"
 ```
 
-### 选择要清理的类型（`--folders`）
+### 解锁「按群 / 好友」对齐分析
+1. 未解密时，可直接点 **「按月浏览」** 查看并清理本地全部 `Pic / Video / Emoji / File / Ptt`。
+2. 如需按具体群聊和好友查看占比并安全清理：
+   - 从系统托盘彻底退出 QQ；
+   - 准备好你本机 QQNT 的 16 位数据库密钥（参考 [docs/decryption.md](docs/decryption.md)）；
+   - 在 Web 界面点击右上角 **「解锁按群 / 好友分析」** 输入密钥，工具会**只读复制并解密**数据库到工作目录（绝不改动原库）。
 
-`usage` 和 `orphans` 都支持 `--folders`，默认统计全部五类，你可以只选其中几类：
+---
+
+## 命令行（CLI）用法
+
+除了 Web 界面，也可以继续使用命令行工作流（详见 [docs/local-runner.md](docs/local-runner.md)）：
 
 ```powershell
-# 只统计图片和视频
-python scripts\qq_db.py orphans --ntqq "D:\...\nt_qq" --db work\nt_msg.clean.db `
-  --sqlcipher C:\tools\sqlcipher\bin\sqlcipher.exe --folders Pic,Video --out work\orphans-pic-video.csv
+# 查看帮助
+.\run_local.ps1 -Action Help
+
+# 退出 QQ 后导出只读明文快照并输出空间排行
+.\run_local.ps1 -Action Analyze
+
+# 生成指定群聊/好友的清理计划（自动保护共用文件）
+.\run_local.ps1 -Action Plan -Group '123456789' -Friend 'u_example' -Folders 'Pic,Video,Emoji'
+
+# 先 Dry-Run 预览，确认无误再执行删除
+.\run_local.ps1 -Action Delete -DryRun
+.\run_local.ps1 -Action Delete -Apply
 ```
 
-| 类型 | 内容 | 删除后的影响 |
-|---|---|---|
-| `Pic` | 聊天图片（原图 + 缩略图） | 聊天里变成占位，旧图基本无法重新下载 |
-| `Video` | 聊天视频 | 同上，无法再播放 |
-| `Ptt` | 语音消息 | 无法再回放 |
-| `Emoji` | 表情 / 贴图缓存 | 对应消息里的表情显示空白 |
-| `File` | 收到的文件 | 无法再打开 |
-
-**所有类型对旧消息都只有本地这一份**：服务端只回源近期内容，历史媒体删掉一般无法恢复。所以脚本不替用户判断“删哪个安全”，只负责统计和列出清单；**删除前必须由使用者确认清单**，建议先 `--dry-run` 或先小范围试。
-
-没有“应该删/不该删”的默认判断，删哪些类型由使用者按自己的需求决定；脚本只负责按选择统计和列出清单。
-
-作为 DSH skill 使用：把整个目录放到 `<DSH_HOME>\skills\`（例如 `C:\Users\<你>\.dsh\skills\`），新会话即可通过 `qq-nt-chat-media-cleanup` 调用。
+---
 
 ## 清理安全规则
 
-1. **只删文件，不删数据库**：删 `nt_msg.db` 等于删掉全部聊天记录。
-2. 清理指定群时，只删「该群引用、且其他会话都没引用」的 MD5 文件，否则别的聊天图片会裂。
-3. 图片、视频、语音、表情、文件这五类对旧消息**都只有本地这一份**（服务端只回源近期内容），任何类型的删除都不可逆；脚本只负责统计和列清单，删除前必须由使用者自己确认清单，建议先 `--dry-run` 或先小范围试。
-4. 删除前退出 QQ，避免文件占用；先 `--dry-run` 再执行。
-5. 同一文件被多个会话引用时按会话累加会重复计数，汇总值可能略高于磁盘实际。
+1. **只删媒体文件，不触碰聊天数据库**：删除 `nt_msg.db` 会丢失全部文字聊天记录，本工具绝不改动原库。
+2. **跨会话共享保护**：清理指定群聊或好友时，只删除「仅被选中会话引用」的 MD5 文件；被其他未选中会话共用的媒体会自动跳过保护。
+3. **删除不可逆**：QQ 服务端只保留近期媒体，历史图片/视频/语音删除后通常无法重新下载，请务必在 Dry-Run 预览确认后再执行物理删除。
+4. **退出 QQ 再操作**：导出快照与执行物理删除前需从系统托盘彻底退出 QQ。
+
+---
+
+## 开源依赖与致谢
+
+- 上游基础项目：[Arymodu/qq-nt-chat-media-cleanup](https://github.com/Arymodu/qq-nt-chat-media-cleanup)（MIT License）
+- [Pillow](https://python-pillow.org/)（HPND License）— 缩略图与视频封面压缩
+- [pysilk-mod](https://github.com/DCZYewen/Python-Silk-Module)（BSD-3-Clause License）— QQ SILK v3 语音解码
+- [SQLCipher](https://www.zetetic.net/sqlcipher/)（BSD-3-Clause License）— 运行时按需从 MSYS2 下载，不随仓库分发
+- 可选增强：若系统 `PATH` 中存在 `ffmpeg` 或已安装 `opencv-python-headless`（Apache-2.0），将作为非 QQNT 原生视频封面抽帧与标准 AMR 音频转码的兜底方案。
 
 ## 目录结构
 
+```text
+setup.ps1                # 一键安装 .venv 依赖与 SQLCipher CLI
+start_web.bat            # Windows 双击一键启动入口
+run_local.ps1            # PowerShell 统一启动与 CLI 脚本
+requirements.txt         # Python 依赖清单（Pillow, pysilk-mod）
+scripts/
+  web_ui.py              # 本地 Web 控制台后端（127.0.0.1）
+  plan_by_chat.py        # 只读快照解密、按会话规划与安全删除
+  qq_db.py               # QQNT 数据库解析工具
+  fetch_sqlcipher.py     # 自动下载 MSYS2 SQLCipher CLI
+web/
+  index.html             # Web 控制台页面
+  app.js                 # 前端交互逻辑
+  style.css              # 浅色/深色主题与蓝看红删视觉系统
+docs/
+  decryption.md          # 数据库解密原理与风险说明
+  local-runner.md        # 命令行与本地运行指南
 ```
-SKILL.md                 # DSH skill 说明
-README.md
-docs/decryption.md       # 数据库解密的说明与风险提示
-scripts/fetch_sqlcipher.py
-scripts/qq_db.py         # usage / orphans / delete / export
-```
-
-## 路径注意
-
-- 中间文件和导出目录请用普通路径（例如 `D:\qq-work`），**不要放在含 8.3 短名（`ADMINI~1`）的 `%TEMP%` 下**：mingw 版 sqlcipher 在部分短路径上会报 `unable to open database file (14)`。
-- 路径含空格时记得用引号包住。
-
-## 兼容性
-
-- 设计参考版本：QQ NT 9.9.x（Windows）
-- 常见参数：`cipher_page_size=4096`、`kdf_iter=4000`、`HMAC_SHA1`、`PBKDF2_HMAC_SHA512`、1024 字节私有头
-- 其他版本可能不同，详见 [docs/decryption.md](docs/decryption.md)
-
-## 本项目不提供
-
-- 密钥提取脚本、调试器脚本、任何 QQ 客户端文件
-- 对登录、云端数据、他人账号的任何访问能力
-- 批量自动化抓取他人聊天记录的功能
-
-## 免责声明
-
-本项目按 MIT 协议“AS IS”提供，不附带任何担保。作者不对因使用本项目造成的账号处罚、数据丢失、法律纠纷或其他损失负责。请仅用于管理自己的数据，并遵守 QQ 软件许可协议及当地法律法规。
 
 ## License
 
-MIT
+[MIT](LICENSE)

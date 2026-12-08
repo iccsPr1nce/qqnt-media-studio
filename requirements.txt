@@ -1,0 +1,5 @@
+# Fast JPEG thumbnails for large images & video covers (HPND / MIT-compatible)
+Pillow>=10.0.0
+
+# In-browser decoding of QQNT SILK v3 (.amr) voice messages (BSD-3-Clause)
+pysilk-mod>=1.6.0

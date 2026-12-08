@@ -110,20 +110,26 @@ def friend_names(profile_plain):
     con = sqlite3.connect(profile_plain)
     names = {}
     try:
-        for table in ('profile_info_v2', 'profile_info_v6'):
+        # Prefer newer profile_info_v6 over profile_info_v2.
+        # Columns: [1000]=uid, [1001]=QID, [1002]=uin(QQ号), [20002]=nick(昵称), [20009]=remark(备注)
+        for table in ('profile_info_v6', 'profile_info_v2'):
             try:
-                for uid, uin, nick in con.execute(
-                        f'select [1000],[1002],[20002] from {table}'):
-                    if uid and uid not in names:
-                        names[uid] = (nick or '', uin or '')
+                for uid, qid, uin, nick, remark in con.execute(
+                        f'select [1000],[1001],[1002],[20002],[20009] from {table}'):
+                    if not uid:
+                        continue
+                    display = (remark or '').strip() or (nick or '').strip() or (qid or '').strip()
+                    uin_s = str(uin) if uin is not None else ''
+                    if uid not in names:
+                        names[uid] = (display, uin_s)
+                    else:
+                        prev_name, prev_uin = names[uid]
+                        if not prev_name and display:
+                            names[uid] = (display, prev_uin or uin_s)
+                        elif not prev_uin and uin_s:
+                            names[uid] = (prev_name, uin_s)
             except sqlite3.Error:
                 pass
-        try:
-            for uid, remark in con.execute('select [1000],[1001] from buddy_list'):
-                if uid and remark:
-                    names[uid] = (remark, names.get(uid, ('', ''))[1])
-        except sqlite3.Error:
-            pass
     finally:
         con.close()
     return names

@@ -1,0 +1,3299 @@
+(() => {
+  const CSRF = window.__CSRF__ || "";
+  const ALL_FOLDERS = ["Pic", "Video", "Emoji", "File", "Ptt"];
+  const SETTINGS_KEY = "qqnt-studio-settings";
+  const DEFAULT_SETTINGS = {
+    videoMode: "inline",            // "inline" | "hover" | "poster"
+    videoMaxAutoMB: 20,             // 0 = disabled, -1 = unlimited, >0 = MB threshold
+    lightboxVideoAutoplay: "limit", // "limit" | "always" | "manual"
+    gifMode: "auto",                // "auto" | "hover" | "static"
+    gifMaxAutoMB: 10,               // 0 = disabled, -1 = unlimited, >0 = MB threshold
+    audioAutoplay: true,
+  };
+
+  function loadSettings() {
+    try {
+      const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}");
+      return { ...DEFAULT_SETTINGS, ...(raw && typeof raw === "object" ? raw : {}) };
+    } catch {
+      return { ...DEFAULT_SETTINGS };
+    }
+  }
+
+  function persistSettings() {
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(state.settings));
+    } catch {}
+  }
+
+  const state = {
+    tab: "groups", // groups | friends | months | orphans
+    workPath: "",
+    overview: null,
+    qqRunning: false,
+    chats: [],
+    settings: loadSettings(),
+    planItems: new Map(),          // Unified cleanup plan cart: key -> { key, type, tag, title, scope, payload, estBytes }
+    pickedFiles: new Map(),        // Explicitly checked individual files: rel -> item
+    excludedFiles: new Map(),      // Individual files excluded from bulk plan rules: rel -> item snapshot
+    lastPickedIdx: -1,             // For Shift+Click range selection on media cards
+    selectedChats: new Map(),      // mirrors chat items in planItems for sidebar red delete checkboxes
+    viewedChats: new Map(),        // chats checked with BLUE view checkbox in 群聊/好友
+    viewedChatMonths: new Map(),   // sub-months checked with BLUE view checkbox: "group:id|YYYY-MM" -> meta
+    expandedChats: new Set(),      // set of "group:id" or "friend:id"
+    chatMonthsCache: new Map(),    // key "group:id::folders" -> sub-month array
+    selectedMonths: new Map(),     // months checked in 按月浏览 (for multi-select display)
+    selectedMonthChats: new Map(), // subchats checked in 按月浏览 (for multi-select display)
+    expandedMonths: new Set(),     // set of "YYYY-MM"
+    monthChatsCache: new Map(),    // key "YYYY-MM::folders" -> subchat array
+    activeView: null,              // { kind: "group"|"friend"|"disk"|"multi_months"|"multi_chats"|"orphan", id, title, sub, ... }
+    gallery: {
+      items: [],
+      total: 0,
+      totalBytes: 0,
+      uniqueBytes: 0,
+      offset: 0,
+      limit: 60,
+      variant: "all",
+      folders: new Set(ALL_FOLDERS),
+      selectedMonths: null, // null = all months; Set<string> = explicit subset
+      monthStats: [],       // [{month, bytes, files}]
+      sort: "size",
+      loading: false,
+    },
+    lightboxIndex: -1,
+    analyzeTimer: null,
+  };
+
+  let galleryAbort = null;
+  let galleryObserver = null;
+  let videoObserver = null;
+  let gallerySeq = 0;
+  const activeInlineVideos = new Set();  // poster DOM nodes currently mounted with inline <video>
+  const bootingInlineVideos = new Set(); // videos currently loading their first frame
+  const pendingInlineVideos = new Set(); // visible poster nodes queued for staggered boot
+  const MAX_INLINE_VIDEOS = 24;
+  const MAX_CONCURRENT_VIDEO_BOOTS = 3;
+
+  // Shared single-instance inline audio player for gallery audio cards
+  const gridAudio = {
+    el: new Audio(),
+    activeRel: "",
+    activeCard: null,
+  };
+  gridAudio.el.preload = "auto";
+
+  function fmtClock(sec) {
+    if (!Number.isFinite(sec) || sec < 0) return "0:00";
+    const m = Math.floor(sec / 60);
+    const s = Math.floor(sec % 60);
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  const PLAY_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="8 5 19 12 8 19 8 5"/></svg>`;
+  const PAUSE_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>`;
+
+  function resetGridAudioCardUI(card) {
+    if (!card) return;
+    const thumb = card.querySelector(".audio-thumb");
+    const btn = card.querySelector(".audio-play-btn");
+    const st = card.querySelector(".audio-card-status");
+    const bar = card.querySelector(".audio-card-progress > i");
+    thumb?.classList.remove("is-playing");
+    if (btn) {
+      btn.classList.remove("is-loading");
+      btn.innerHTML = PLAY_SVG;
+    }
+    if (st) st.textContent = st.dataset.defaultText || "点击试听语音";
+    if (bar) bar.style.width = "0%";
+  }
+
+  function stopGridAudio() {
+    try {
+      gridAudio.el.pause();
+      gridAudio.el.removeAttribute("src");
+      gridAudio.el.load();
+    } catch {}
+    resetGridAudioCardUI(gridAudio.activeCard);
+    gridAudio.activeRel = "";
+    gridAudio.activeCard = null;
+  }
+
+  gridAudio.el.addEventListener("timeupdate", () => {
+    const card = gridAudio.activeCard;
+    if (!card) return;
+    const dur = gridAudio.el.duration;
+    const cur = gridAudio.el.currentTime;
+    const bar = card.querySelector(".audio-card-progress > i");
+    const st = card.querySelector(".audio-card-status");
+    if (bar && Number.isFinite(dur) && dur > 0) {
+      bar.style.width = `${Math.min(100, (cur / dur) * 100).toFixed(1)}%`;
+    }
+    if (st && Number.isFinite(dur) && dur > 0) {
+      st.textContent = `${fmtClock(cur)} / ${fmtClock(dur)}`;
+    }
+  });
+
+  gridAudio.el.addEventListener("ended", () => {
+    stopGridAudio();
+  });
+
+  gridAudio.el.addEventListener("error", () => {
+    if (!gridAudio.activeRel) return;
+    const badRel = gridAudio.activeRel;
+    stopGridAudio();
+    fetch(`/api/audio?rel=${encodeURIComponent(badRel)}`)
+      .then((r) => r.ok ? null : r.json().catch(() => null))
+      .then((data) => {
+        showToast(data?.error || "该音频文件无法解码或已损坏");
+      })
+      .catch(() => showToast("音频加载失败"));
+  });
+
+  function toggleGridAudioPlay(item, card) {
+    const rel = item.rel;
+    const thumb = card.querySelector(".audio-thumb");
+    const btn = card.querySelector(".audio-play-btn");
+    const st = card.querySelector(".audio-card-status");
+
+    if (gridAudio.activeRel === rel && gridAudio.activeCard === card) {
+      if (gridAudio.el.paused) {
+        gridAudio.el.play().then(() => {
+          thumb?.classList.add("is-playing");
+          if (btn) btn.innerHTML = PAUSE_SVG;
+        }).catch(() => {});
+      } else {
+        gridAudio.el.pause();
+        thumb?.classList.remove("is-playing");
+        if (btn) btn.innerHTML = PLAY_SVG;
+      }
+      return;
+    }
+
+    stopGridAudio();
+    gridAudio.activeRel = rel;
+    gridAudio.activeCard = card;
+    if (btn) {
+      btn.classList.add("is-loading");
+      btn.innerHTML = PAUSE_SVG;
+    }
+    if (st) st.textContent = "正在解码语音...";
+    gridAudio.el.src = `/api/audio?rel=${encodeURIComponent(rel)}`;
+    gridAudio.el.play().then(() => {
+      if (gridAudio.activeRel !== rel) return;
+      btn?.classList.remove("is-loading");
+      thumb?.classList.add("is-playing");
+      if (btn) btn.innerHTML = PAUSE_SVG;
+    }).catch(() => {
+      if (gridAudio.activeRel === rel) stopGridAudio();
+    });
+  }
+
+  function canAutoplayVideo(bytes) {
+    const mb = Number(state.settings.videoMaxAutoMB);
+    if (mb === 0) return false;
+    if (mb < 0) return true;
+    return (bytes || 0) <= mb * 1024 * 1024;
+  }
+
+  function canAutoplayGif(bytes) {
+    const mb = Number(state.settings.gifMaxAutoMB);
+    if (mb === 0) return false;
+    if (mb < 0) return true;
+    return (bytes || 0) <= mb * 1024 * 1024;
+  }
+
+  function shouldLightboxAutoplayVideo(bytes) {
+    const mode = state.settings.lightboxVideoAutoplay;
+    if (mode === "always") return true;
+    if (mode === "manual") return false;
+    return canAutoplayVideo(bytes);
+  }
+
+  function pumpPendingInlineVideos() {
+    while (
+      pendingInlineVideos.size > 0
+      && activeInlineVideos.size < MAX_INLINE_VIDEOS
+      && bootingInlineVideos.size < MAX_CONCURRENT_VIDEO_BOOTS
+    ) {
+      const nextEl = pendingInlineVideos.values().next().value;
+      pendingInlineVideos.delete(nextEl);
+      if (nextEl && nextEl.isConnected && state.lightboxIndex < 0) {
+        mountInlineVideoNow(nextEl);
+      }
+    }
+  }
+
+  function mountInlineVideoNow(posterEl) {
+    if (!posterEl || !posterEl.isConnected) return;
+    if (activeInlineVideos.has(posterEl)) return;
+    const src = posterEl.dataset.videoSrc;
+    if (!src) return;
+
+    activeInlineVideos.add(posterEl);
+    bootingInlineVideos.add(posterEl);
+
+    const finishBoot = () => {
+      if (bootingInlineVideos.delete(posterEl)) {
+        pumpPendingInlineVideos();
+      }
+    };
+
+    const bootTimeout = setTimeout(finishBoot, 2500);
+    const v = document.createElement("video");
+    v.className = "video-inline-el";
+    v.muted = true;
+    v.loop = true;
+    v.playsInline = true;
+    v.preload = "auto";
+    v.src = src;
+    v.addEventListener("playing", () => {
+      clearTimeout(bootTimeout);
+      if (activeInlineVideos.has(posterEl)) posterEl.classList.add("is-playing");
+      finishBoot();
+    }, { once: true });
+    v.addEventListener("loadeddata", () => {
+      clearTimeout(bootTimeout);
+      finishBoot();
+    }, { once: true });
+    v.addEventListener("error", () => {
+      clearTimeout(bootTimeout);
+      finishBoot();
+      stopInlineVideo(posterEl);
+    }, { once: true });
+    posterEl.appendChild(v);
+    v.play().catch(() => {
+      clearTimeout(bootTimeout);
+      finishBoot();
+    });
+  }
+
+  function startInlineVideo(posterEl) {
+    if (!posterEl || !posterEl.isConnected) return;
+    if (activeInlineVideos.has(posterEl)) return;
+    const src = posterEl.dataset.videoSrc;
+    if (!src) return;
+    if (activeInlineVideos.size >= MAX_INLINE_VIDEOS || bootingInlineVideos.size >= MAX_CONCURRENT_VIDEO_BOOTS) {
+      pendingInlineVideos.add(posterEl);
+      return;
+    }
+    pendingInlineVideos.delete(posterEl);
+    mountInlineVideoNow(posterEl);
+  }
+
+  function stopInlineVideo(posterEl) {
+    if (!posterEl) return;
+    pendingInlineVideos.delete(posterEl);
+    bootingInlineVideos.delete(posterEl);
+    activeInlineVideos.delete(posterEl);
+    posterEl.classList.remove("is-playing");
+    posterEl.querySelectorAll("video.video-inline-el").forEach((v) => {
+      try {
+        v.pause();
+        v.removeAttribute("src");
+        v.load();
+      } catch {}
+      v.remove();
+    });
+    pumpPendingInlineVideos();
+  }
+
+  function stopAllInlineVideos() {
+    if (videoObserver) {
+      videoObserver.disconnect();
+      videoObserver = null;
+    }
+    pendingInlineVideos.clear();
+    bootingInlineVideos.clear();
+    for (const el of Array.from(activeInlineVideos)) {
+      stopInlineVideo(el);
+    }
+  }
+
+  function setupVideoObserver() {
+    if (videoObserver) {
+      videoObserver.disconnect();
+      videoObserver = null;
+    }
+    if (state.settings.videoMode !== "inline") return;
+    const scrollRoot = document.getElementById("galleryScroll");
+    if (!scrollRoot || typeof IntersectionObserver === "undefined") return;
+    videoObserver = new IntersectionObserver((entries) => {
+      entries.forEach((entry) => {
+        const poster = entry.target;
+        if (entry.isIntersecting && state.lightboxIndex < 0) {
+          startInlineVideo(poster);
+        } else {
+          stopInlineVideo(poster);
+        }
+      });
+    }, { root: scrollRoot, threshold: 0.35, rootMargin: "40px 0px" });
+
+    document.querySelectorAll('#galleryGrid .video-poster[data-video-auto="1"]').forEach((el) => {
+      videoObserver.observe(el);
+    });
+  }
+
+  function teardownMediaElements(container) {
+    if (!container) return;
+    if (container.id === "galleryGrid") {
+      stopAllInlineVideos();
+      stopGridAudio();
+    }
+    container.querySelectorAll("video, audio").forEach((m) => {
+      try {
+        m.pause();
+        m.removeAttribute("src");
+        m.load();
+      } catch {}
+    });
+    container.querySelectorAll("img").forEach((img) => {
+      try {
+        if (!img.complete) img.removeAttribute("src");
+      } catch {}
+    });
+  }
+
+  const AVATAR_PALETTE = [
+    "#3b5bdb", "#0f766e", "#b45309", "#be123c", "#4338ca", "#0369a1", "#4d7c0f", "#7c2d12"
+  ];
+
+  function fmtBytes(bytes) {
+    if (!bytes || bytes <= 0) return "0 B";
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let i = 0;
+    let val = bytes;
+    while (val >= 1024 && i < units.length - 1) {
+      val /= 1024;
+      i++;
+    }
+    return `${val >= 100 || i <= 1 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[i]}`;
+  }
+
+  function fmtDate(ts) {
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+  }
+
+  function hashColor(str) {
+    let h = 0;
+    for (let i = 0; i < str.length; i++) h = (h * 31 + str.charCodeAt(i)) >>> 0;
+    return AVATAR_PALETTE[h % AVATAR_PALETTE.length];
+  }
+
+  function escapeHtml(s) {
+    return String(s ?? "").replace(/[&<>"']/g, (c) => (
+      { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+    ));
+  }
+
+  async function apiGet(url, signal) {
+    const res = await fetch(url, { cache: "no-store", signal });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  async function apiPost(url, body) {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-CSRF-Token": CSRF,
+      },
+      body: JSON.stringify(body || {}),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    const el = document.getElementById("toast");
+    el.textContent = msg;
+    el.classList.remove("hidden");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), 2600);
+  }
+
+  function getSidebarFolders() {
+    return Array.from(document.querySelectorAll("#cleanupFolderChips input:checked")).map((el) => el.value);
+  }
+
+  function getGalleryFoldersList() {
+    return ALL_FOLDERS.filter((f) => state.gallery.folders.has(f));
+  }
+
+  function syncGalleryFolderCheckboxes() {
+    document.querySelectorAll("#galleryFolderChips input[type=checkbox]").forEach((cb) => {
+      cb.checked = state.gallery.folders.has(cb.value);
+    });
+  }
+
+  function updateGalleryFolderBadges(folderCounts) {
+    document.querySelectorAll("#galleryFolderChips .folder-pill-check").forEach((el) => {
+      const f = el.dataset.folder;
+      const fc = folderCounts?.[f];
+      const em = el.querySelector(".fsize");
+      if (em) em.textContent = fc && fc.bytes > 0 ? fmtBytes(fc.bytes) : "0";
+    });
+  }
+
+  function updateThemeIcons() {
+    const dark = document.documentElement.getAttribute("data-theme") === "dark";
+    document.getElementById("themeIconSun").style.display = dark ? "none" : "block";
+    document.getElementById("themeIconMoon").style.display = dark ? "block" : "none";
+  }
+
+  function updateQqStatus(running) {
+    state.qqRunning = running;
+    const pill = document.getElementById("qqStatusPill");
+    const txt = document.getElementById("qqStatusText");
+    pill.classList.toggle("is-warn", running);
+    pill.classList.toggle("is-ok", !running);
+    txt.textContent = running ? "QQ 运行中（分析/清理前需退出）" : "QQ 已退出 · 可安全操作";
+    document.getElementById("analyzeQqWarn").classList.toggle("hidden", !running);
+    document.getElementById("planQqWarn").classList.toggle("hidden", !running);
+  }
+
+  function renderOverview(ov) {
+    state.overview = ov;
+    updateQqStatus(Boolean(ov.qq_running));
+
+    document.getElementById("totalBytesLabel").textContent = fmtBytes(ov.total_bytes);
+    document.getElementById("totalFilesLabel").textContent = `${(ov.total_files || 0).toLocaleString()} 个媒体文件`;
+    document.getElementById("kpiOri").textContent = fmtBytes(ov.pic_breakdown?.ori_bytes || 0);
+    document.getElementById("kpiThumb").textContent = fmtBytes(ov.pic_breakdown?.thumb_bytes || 0);
+
+    const snapBtn = document.getElementById("snapshotBtnLabel");
+    if (ov.chat_ready) {
+      document.getElementById("kpiChats").textContent = `${ov.groups_count} 群 · ${ov.friends_count} 好友`;
+      document.getElementById("kpiOrphans").textContent = fmtBytes(ov.orphan_bytes || 0);
+      snapBtn.textContent = ov.snapshot?.snapshot_fresh ? "快照已就绪 · 重新分析" : "快照已过期 · 更新分析";
+    } else {
+      document.getElementById("kpiChats").textContent = "未解锁";
+      document.getElementById("kpiOrphans").textContent = "需解锁";
+      snapBtn.textContent = "解锁按群 / 好友分析";
+    }
+
+    const total = Math.max(1, ov.total_bytes || 1);
+    const segs = [
+      { label: "Pic 原图", bytes: ov.pic_breakdown?.ori_bytes || 0, color: "var(--c-pic-ori)" },
+      { label: "Pic 缩略图", bytes: ov.pic_breakdown?.thumb_bytes || 0, color: "var(--c-pic-thumb)" },
+      { label: "Emoji 表情", bytes: ov.categories?.Emoji?.bytes || 0, color: "var(--c-emoji)" },
+      { label: "Video 视频", bytes: ov.categories?.Video?.bytes || 0, color: "var(--c-video)" },
+      { label: "File 文件", bytes: ov.categories?.File?.bytes || 0, color: "var(--c-file)" },
+      { label: "Ptt 语音", bytes: ov.categories?.Ptt?.bytes || 0, color: "var(--c-ptt)" },
+    ].filter((s) => s.bytes > 0);
+
+    document.getElementById("storageBar").innerHTML = segs
+      .map((s) => `<div class="storage-seg" style="width:${(s.bytes / total * 100).toFixed(2)}%;background:${s.color}" title="${s.label}: ${fmtBytes(s.bytes)}"></div>`)
+      .join("");
+
+    document.getElementById("categoryLegend").innerHTML = segs
+      .map((s) => `<span class="legend-item"><span class="legend-swatch" style="background:${s.color}"></span>${s.label} <strong>${fmtBytes(s.bytes)}</strong></span>`)
+      .join("");
+  }
+
+  /* ==================== Month Multi-Select Popover (Requirement 1) ==================== */
+  function getEffectiveMonthParam() {
+    const sel = state.gallery.selectedMonths;
+    if (sel === null) return "All";
+    if (sel.size === 0) return "__NONE__";
+    return Array.from(sel).join(",");
+  }
+
+  function renderMonthPicker() {
+    const stats = state.gallery.monthStats || [];
+    const listEl = document.getElementById("monthPickerList");
+    const labelEl = document.getElementById("monthPickerLabel");
+    const summaryEl = document.getElementById("monthPopSummary");
+    const sel = state.gallery.selectedMonths;
+
+    const totalMonths = stats.length;
+    if (totalMonths === 0) {
+      labelEl.textContent = "无月份数据";
+      summaryEl.textContent = "0 个月";
+      listEl.innerHTML = `<div class="empty-hint" style="padding:14px">暂无月份</div>`;
+      return;
+    }
+
+    const isAll = sel === null || (sel.size === totalMonths && stats.every((m) => sel.has(m.month)));
+    if (isAll) {
+      labelEl.textContent = `全部月份 (${totalMonths})`;
+      summaryEl.textContent = `已全选 ${totalMonths} 个月`;
+    } else if (sel.size === 0) {
+      labelEl.textContent = "未选月份 (0)";
+      summaryEl.textContent = "未选中任何月份";
+    } else {
+      let sumB = 0;
+      stats.forEach((m) => { if (sel.has(m.month)) sumB += m.bytes; });
+      labelEl.textContent = `已选 ${sel.size}/${totalMonths} 月 · ${fmtBytes(sumB)}`;
+      summaryEl.textContent = `已选 ${sel.size} 月 · ${fmtBytes(sumB)}`;
+    }
+
+    const maxB = Math.max(1, ...stats.map((m) => m.bytes));
+    listEl.innerHTML = stats.map((m) => {
+      const checked = sel === null || sel.has(m.month);
+      const pct = (m.bytes / maxB * 100).toFixed(1);
+      return `
+        <label class="month-pop-item">
+          <input type="checkbox" value="${escapeHtml(m.month)}" ${checked ? "checked" : ""} />
+          <span class="month-pop-ym">${escapeHtml(m.month)}</span>
+          <span class="month-pop-bar"><i style="width:${pct}%"></i></span>
+          <span class="month-pop-size">${fmtBytes(m.bytes)} · ${m.files}</span>
+        </label>`;
+    }).join("");
+
+    listEl.querySelectorAll("input[type=checkbox]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        if (state.gallery.selectedMonths === null) {
+          state.gallery.selectedMonths = new Set(stats.map((m) => m.month));
+        }
+        if (cb.checked) state.gallery.selectedMonths.add(cb.value);
+        else state.gallery.selectedMonths.delete(cb.value);
+        if (state.gallery.selectedMonths.size === stats.length) {
+          state.gallery.selectedMonths = null;
+        }
+        renderMonthPicker();
+        renderInspectorActions();
+        loadGallery(false);
+      });
+    });
+  }
+
+  /* ==================== Sidebar: Groups / Friends / Expandable Months Tree / Orphans ==================== */
+  async function loadMonthSubChats(month) {
+    const folders = getSidebarFolders();
+    const fKey = (folders.length ? folders : ALL_FOLDERS).join(",");
+    const cacheKey = `${month}::${fKey}`;
+    if (state.monthChatsCache.has(cacheKey)) return state.monthChatsCache.get(cacheKey);
+    const data = await apiGet(`/api/month-chats?month=${encodeURIComponent(month)}&folders=${encodeURIComponent(fKey)}`);
+    const rows = data.chats || [];
+    state.monthChatsCache.set(cacheKey, rows);
+    return rows;
+  }
+
+  function applyMonthsMultiView(fallbackMonthObj) {
+    const wholeMonths = Array.from(state.selectedMonths.keys());
+    const subEntries = Array.from(state.selectedMonthChats.entries());
+
+    if (wholeMonths.length > 0 || subEntries.length > 0) {
+      const titleParts = [];
+      if (wholeMonths.length) titleParts.push(`${wholeMonths.length} 个整月`);
+      if (subEntries.length) titleParts.push(`${subEntries.length} 个月内会话`);
+      const detailLabels = [
+        ...wholeMonths.slice(0, 3),
+        ...subEntries.slice(0, 3).map(([, s]) => `${s.month} ${s.name}`),
+      ];
+      selectView({
+        kind: "multi_months",
+        id: "multi",
+        wholeMonths,
+        monthChats: subEntries.map(([k]) => k),
+        title: `多选联合展示（${titleParts.join(" + ")}）`,
+        sub: detailLabels.join("、") + (wholeMonths.length + subEntries.length > detailLabels.length ? " 等" : ""),
+      });
+      return;
+    }
+
+    if (fallbackMonthObj) {
+      selectView({
+        kind: "disk",
+        id: fallbackMonthObj.month,
+        monthObj: fallbackMonthObj,
+        title: `${fallbackMonthObj.month} 全部本地媒体`,
+        sub: "点左侧 ▸ 可展开该月各会话占比；勾选多个月份或子会话即可联合展示与清理",
+      });
+    }
+  }
+
+  /* ==================== Month Tree Delete Helpers (Red Delete Checkboxes) ==================== */
+  function isMonthWholeMarkedDelete(month) {
+    for (const entry of state.planItems.values()) {
+      if (entry.payload?.type === "month" && entry.payload.month === month) return true;
+    }
+    return false;
+  }
+
+  function getMonthSubMarkedDeleteSet(month) {
+    const out = new Set();
+    for (const entry of state.planItems.values()) {
+      const p = entry.payload;
+      if (p?.type === "month_chat" && p.month === month) {
+        out.add(`${p.kind}:${p.id}`);
+      }
+    }
+    return out;
+  }
+
+  function isSubchatMarkedDelete(month, kind, id) {
+    if (isMonthWholeMarkedDelete(month)) return true;
+    for (const entry of state.planItems.values()) {
+      const p = entry.payload;
+      if (p?.type === "month_chat" && p.month === month && p.kind === kind && p.id === id) return true;
+    }
+    return false;
+  }
+
+  function clearMonthDeletePlans(month) {
+    for (const [k, entry] of Array.from(state.planItems.entries())) {
+      const p = entry.payload;
+      if ((p?.type === "month" || p?.type === "month_chat") && p.month === month) {
+        state.planItems.delete(k);
+      }
+    }
+    pruneOrphanExclusions();
+  }
+
+  function removeSubchatDeletePlan(month, kind, id) {
+    for (const [k, entry] of Array.from(state.planItems.entries())) {
+      const p = entry.payload;
+      if (p?.type === "month_chat" && p.month === month && p.kind === kind && p.id === id) {
+        state.planItems.delete(k);
+      }
+    }
+    pruneOrphanExclusions();
+  }
+
+  function makeMonthPlanEntry(month, mObj, folders) {
+    const fKey = folders.slice().sort().join(",");
+    let est = 0;
+    if (mObj) folders.forEach((f) => { est += mObj[f] || 0; });
+    return {
+      key: `month|${month}|${fKey}|all`,
+      tag: "月",
+      tagCls: "group",
+      title: `${month} 整月媒体`,
+      scope: `${folders.join(", ")} · ${variantLabel("all")}`,
+      estBytes: est,
+      payload: { type: "month", month, folders: folders.slice(), variant: "all" },
+    };
+  }
+
+  function makeMonthChatPlanEntry(month, scObj, folders) {
+    const fKey = folders.slice().sort().join(",");
+    const tok = `${month}|${scObj.kind}:${scObj.id}`;
+    return {
+      key: `month_chat|${tok}|${fKey}|all`,
+      tag: scObj.kind === "group" ? "群" : scObj.kind === "friend" ? "友" : "孤",
+      tagCls: scObj.kind,
+      title: `${month} · ${scObj.name}`,
+      scope: `${folders.join(", ")} · ${variantLabel("all")}`,
+      estBytes: scObj.unique_bytes || scObj.bytes || 0,
+      payload: {
+        type: "month_chat",
+        month,
+        kind: scObj.kind,
+        id: scObj.id,
+        name: scObj.name,
+        folders: folders.slice(),
+        variant: "all",
+      },
+    };
+  }
+
+  function pruneRedundantManualPicks() {
+    for (const [rel, item] of Array.from(state.pickedFiles.entries())) {
+      if (isItemCoveredByBulkPlan(item)) state.pickedFiles.delete(rel);
+    }
+    syncManualPlanEntry();
+  }
+
+  function updateSidebarLegend() {
+    const el = document.getElementById("sidebarLegend");
+    if (!el) return;
+    const chatReady = Boolean(state.overview?.chat_ready);
+    if (state.tab === "months" || ((state.tab === "groups" || state.tab === "friends") && chatReady)) {
+      el.classList.remove("hidden");
+      el.innerHTML = `
+        <span class="legend-pill is-view"><i class="legend-dot is-view"></i>蓝框 = 筛选查看</span>
+        <span class="legend-pill is-del">红框 = 标记删除<i class="legend-dot is-del"></i></span>`;
+    } else {
+      el.classList.add("hidden");
+      el.innerHTML = "";
+    }
+  }
+
+  async function renderMonthsTree() {
+    const listEl = document.getElementById("sidebarList");
+    const prevScrollTop = listEl.scrollTop;
+    const months = state.overview?.months || [];
+    if (!months.length) {
+      listEl.innerHTML = `<div class="empty-hint">未在 nt_data 中找到分月媒体目录。</div>`;
+      return;
+    }
+    const maxBytes = Math.max(1, ...months.map((m) => m.bytes));
+    const chatReady = Boolean(state.overview?.chat_ready);
+    const folders = getSidebarFolders();
+    const effFolders = folders.length ? folders : ALL_FOLDERS.slice();
+    const fKey = effFolders.join(",");
+
+    listEl.innerHTML = months.map((m) => {
+      const isWhole = state.selectedMonths.has(m.month);
+      const selectedSubCount = Array.from(state.selectedMonthChats.keys()).filter((k) => k.startsWith(`${m.month}|`)).length;
+      const active = (state.activeView?.kind === "disk" && state.activeView?.id === m.month)
+        || (state.activeView?.kind === "multi_months" && (isWhole || selectedSubCount > 0));
+      const checked = isWhole;
+      const delWhole = isMonthWholeMarkedDelete(m.month);
+      const delSubSet = getMonthSubMarkedDeleteSet(m.month);
+      const delSubCount = delSubSet.size;
+      const expanded = state.expandedMonths.has(m.month);
+      const cachedSubs = expanded ? state.monthChatsCache.get(`${m.month}::${fKey}`) : null;
+
+      let subHtml = "";
+      if (expanded) {
+        if (!chatReady) {
+          subHtml = `<div class="month-sublist"><div class="subchat-hint">需先解锁数据库快照，才可按会话展开</div></div>`;
+        } else if (!cachedSubs) {
+          subHtml = `<div class="month-sublist"><div class="subchat-hint">正在统计该月各会话占比...</div></div>`;
+        } else if (!cachedSubs.length) {
+          subHtml = `<div class="month-sublist"><div class="subchat-hint">该月在所选目录下无媒体记录</div></div>`;
+        } else {
+          const checkedInMonth = isWhole ? cachedSubs.length : selectedSubCount;
+          const delInMonth = delWhole ? cachedSubs.length : cachedSubs.filter((sc) => delSubSet.has(`${sc.kind}:${sc.id}`)).length;
+          const barHtml = cachedSubs.length > 1
+            ? `<div class="month-sublist-bar">
+                <span class="month-sublist-actions">
+                  <span>看 ${checkedInMonth}/${cachedSubs.length}</span>
+                  <button class="btn-text subchat-invert-btn" data-month="${escapeHtml(m.month)}" type="button">反选</button>
+                </span>
+                <span class="month-sublist-actions">
+                  <span style="color:var(--danger)">删 ${delInMonth}/${cachedSubs.length}</span>
+                  <button class="btn-text btn-text-danger subchat-del-invert-btn" data-month="${escapeHtml(m.month)}" type="button">反选</button>
+                </span>
+              </div>`
+            : "";
+          subHtml = `<div class="month-sublist">${barHtml}` + cachedSubs.map((sc) => {
+            const subKey = `${m.month}|${sc.kind}:${sc.id}`;
+            const scChecked = isWhole || state.selectedMonthChats.has(subKey);
+            const scDel = delWhole || delSubSet.has(`${sc.kind}:${sc.id}`);
+            const scActive = state.activeView?.kind === "multi_months" && state.activeView.monthChats?.length === 1 && state.activeView.monthChats[0] === subKey && !state.activeView.wholeMonths?.length;
+            const tagText = sc.kind === "group" ? "群" : sc.kind === "friend" ? "友" : "孤";
+            return `
+              <div class="subchat-row ${scActive ? "active" : ""} ${scDel ? "is-del" : ""}" data-subkey="${escapeHtml(subKey)}" data-month="${escapeHtml(m.month)}">
+                <input type="checkbox" class="chat-check subchat-check" data-subkey="${escapeHtml(subKey)}" title="蓝框：筛选查看该会话" ${scChecked ? "checked" : ""} />
+                <span class="subchat-tag ${sc.kind}">${tagText}</span>
+                <span class="subchat-name" title="${escapeHtml(sc.name)}">${escapeHtml(sc.name)}</span>
+                <span class="subchat-size">${fmtBytes(sc.bytes)}</span>
+                <label class="month-del-slot ${scDel ? "is-checked" : ""}" title="红框：标记/取消删除该月此会话">
+                  <input type="checkbox" class="del-check subchat-del-check" data-subkey="${escapeHtml(subKey)}" data-month="${escapeHtml(m.month)}" ${scDel ? "checked" : ""} />
+                </label>
+              </div>`;
+          }).join("") + `</div>`;
+        }
+      }
+
+      return `
+        <div class="month-group-wrap">
+          <div class="chat-row month-row-grid ${active ? "active" : ""} ${delWhole || delSubCount > 0 ? "is-del" : ""}" data-month="${escapeHtml(m.month)}">
+            <button class="month-expand-btn ${expanded ? "expanded" : ""}" data-expand="${escapeHtml(m.month)}" title="展开该月会话占比" type="button">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+            <input type="checkbox" class="chat-check month-check" data-month="${escapeHtml(m.month)}" title="蓝框：筛选查看该月" ${checked ? "checked" : ""} />
+            <div class="avatar" style="width:28px;height:28px;font-size:11px;background:${hashColor(m.month)}">${escapeHtml(m.month.slice(-2))}</div>
+            <div class="chat-main">
+              <div class="chat-name">${escapeHtml(m.month)}</div>
+              <div class="chat-meta">图 ${fmtBytes(m.Pic)} · 表 ${fmtBytes(m.Emoji)} · 视 ${fmtBytes(m.Video)}</div>
+              <div class="chat-bar-wrap"><div class="chat-bar-uniq" style="width:${(m.bytes / maxBytes * 100).toFixed(1)}%"></div></div>
+            </div>
+            <div class="chat-size">
+              <span class="chat-size-main">${fmtBytes(m.bytes)}</span>
+              <span class="chat-size-sub">${m.files.toLocaleString()} 项</span>
+            </div>
+            <label class="month-del-slot ${delWhole || delSubCount > 0 ? "is-checked" : ""}" title="红框：标记/取消整月加入清理计划">
+              <input type="checkbox" class="del-check month-del-check" data-month="${escapeHtml(m.month)}" ${delWhole ? "checked" : ""} />
+            </label>
+          </div>
+          ${subHtml}
+        </div>`;
+    }).join("");
+
+    // Set tri-state indeterminate status on partially selected view & delete checkboxes
+    listEl.querySelectorAll(".month-check").forEach((cb) => {
+      const month = cb.dataset.month;
+      const isWhole = state.selectedMonths.has(month);
+      const hasSub = Array.from(state.selectedMonthChats.keys()).some((k) => k.startsWith(`${month}|`));
+      cb.indeterminate = !isWhole && hasSub;
+    });
+    listEl.querySelectorAll(".month-del-check").forEach((cb) => {
+      const month = cb.dataset.month;
+      const isWholeDel = isMonthWholeMarkedDelete(month);
+      const hasSubDel = getMonthSubMarkedDeleteSet(month).size > 0;
+      cb.indeterminate = !isWholeDel && hasSubDel;
+    });
+
+    // Bind expand buttons
+    listEl.querySelectorAll(".month-expand-btn").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const month = btn.dataset.expand;
+        if (state.expandedMonths.has(month)) {
+          state.expandedMonths.delete(month);
+          renderMonthsTree();
+        } else {
+          state.expandedMonths.add(month);
+          renderMonthsTree();
+          if (chatReady) {
+            try {
+              await loadMonthSubChats(month);
+              renderMonthsTree();
+            } catch (err) {
+              showToast(`展开失败：${err.message}`);
+            }
+          }
+        }
+      });
+    });
+
+    // Bind per-month VIEW invert button (blue)
+    listEl.querySelectorAll(".subchat-invert-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const month = btn.dataset.month;
+        const mObj = months.find((x) => x.month === month);
+        const subs = state.monthChatsCache.get(`${month}::${fKey}`) || [];
+        if (!subs.length) return;
+        const wasWhole = state.selectedMonths.has(month);
+        const curSet = new Set();
+        if (wasWhole) {
+          subs.forEach((s) => curSet.add(`${month}|${s.kind}:${s.id}`));
+        } else {
+          for (const k of state.selectedMonthChats.keys()) {
+            if (k.startsWith(`${month}|`)) curSet.add(k);
+          }
+        }
+        state.selectedMonths.delete(month);
+        for (const k of Array.from(state.selectedMonthChats.keys())) {
+          if (k.startsWith(`${month}|`)) state.selectedMonthChats.delete(k);
+        }
+        const nextSubs = subs.filter((s) => !curSet.has(`${month}|${s.kind}:${s.id}`));
+        if (nextSubs.length === subs.length && mObj) {
+          state.selectedMonths.set(month, mObj);
+        } else {
+          nextSubs.forEach((s) => state.selectedMonthChats.set(`${month}|${s.kind}:${s.id}`, s));
+        }
+        updateSelectionDock();
+        applyMonthsMultiView(mObj || months[0]);
+        renderMonthsTree();
+      });
+    });
+
+    // Bind per-month DELETE invert button (red)
+    listEl.querySelectorAll(".subchat-del-invert-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const month = btn.dataset.month;
+        const mObj = months.find((x) => x.month === month);
+        const subs = state.monthChatsCache.get(`${month}::${fKey}`) || [];
+        if (!subs.length) return;
+        const wasWholeDel = isMonthWholeMarkedDelete(month);
+        const curDel = wasWholeDel ? new Set(subs.map((s) => `${s.kind}:${s.id}`)) : getMonthSubMarkedDeleteSet(month);
+        clearMonthDeletePlans(month);
+        const nextDel = subs.filter((s) => !curDel.has(`${s.kind}:${s.id}`));
+        if (nextDel.length === subs.length) {
+          const entry = makeMonthPlanEntry(month, mObj, effFolders);
+          state.planItems.set(entry.key, entry);
+        } else {
+          nextDel.forEach((s) => {
+            const entry = makeMonthChatPlanEntry(month, s, effFolders);
+            state.planItems.set(entry.key, entry);
+          });
+        }
+        pruneRedundantManualPicks();
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        renderMonthsTree();
+      });
+    });
+
+    // Bind month row click + VIEW checkbox (blue) + DELETE checkbox (red)
+    listEl.querySelectorAll(".month-row-grid").forEach((row) => {
+      const month = row.dataset.month;
+      const mObj = months.find((x) => x.month === month);
+      row.addEventListener("click", (e) => {
+        if (e.target.closest(".month-expand-btn") || e.target.closest(".month-del-slot") || e.target.classList.contains("chat-check")) return;
+        selectView({
+          kind: "disk",
+          id: month,
+          monthObj: mObj,
+          title: `${month} 全部本地媒体`,
+          sub: "蓝框 = 筛选查看 · 红框 = 加入清理计划（点左侧 ▸ 可展开该月各会话）",
+        });
+        renderMonthsTree();
+      });
+
+      const viewCb = row.querySelector(".month-check");
+      viewCb.addEventListener("change", () => {
+        for (const k of Array.from(state.selectedMonthChats.keys())) {
+          if (k.startsWith(`${month}|`)) state.selectedMonthChats.delete(k);
+        }
+        if (viewCb.checked && mObj) state.selectedMonths.set(month, mObj);
+        else state.selectedMonths.delete(month);
+        updateSelectionDock();
+        applyMonthsMultiView(mObj || months[0]);
+        renderMonthsTree();
+      });
+
+      const delSlot = row.querySelector(".month-del-slot");
+      const delCb = row.querySelector(".month-del-check");
+      delSlot.addEventListener("click", (e) => e.stopPropagation());
+      delCb.addEventListener("change", () => {
+        clearMonthDeletePlans(month);
+        if (delCb.checked) {
+          const entry = makeMonthPlanEntry(month, mObj, effFolders);
+          state.planItems.set(entry.key, entry);
+          clearExclusionsForPayload(entry.payload);
+          state.gallery.folders = new Set(effFolders);
+          syncGalleryFolderCheckboxes();
+          pruneRedundantManualPicks();
+          if (state.activeView?.kind === "disk" && state.activeView?.id === month) {
+            loadGallery(false);
+          } else {
+            selectView({
+              kind: "disk",
+              id: month,
+              monthObj: mObj,
+              title: `${month} 全部本地媒体`,
+              sub: "蓝框 = 筛选查看 · 红框 = 加入清理计划（点左侧 ▸ 可展开该月各会话）",
+            });
+          }
+        }
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        renderMonthsTree();
+      });
+    });
+
+    // Bind 2nd-level subchat rows: VIEW checkbox (blue) + DELETE checkbox (red)
+    listEl.querySelectorAll(".subchat-row").forEach((row) => {
+      const subKey = row.dataset.subkey;
+      const month = row.dataset.month;
+      const mObj = months.find((x) => x.month === month);
+      const subs = state.monthChatsCache.get(`${month}::${fKey}`) || [];
+      const scObj = subs.find((s) => `${month}|${s.kind}:${s.id}` === subKey);
+      if (!scObj) return;
+
+      row.addEventListener("click", (e) => {
+        if (e.target.closest(".month-del-slot") || e.target.classList.contains("chat-check")) return;
+        selectView({
+          kind: "multi_months",
+          id: subKey,
+          wholeMonths: [],
+          monthChats: [subKey],
+          singleSubObj: scObj,
+          title: `${month} · ${scObj.name}`,
+          sub: `${scObj.kind === "group" ? "群聊" : scObj.kind === "friend" ? "好友" : "孤儿"} · 该月占用 ${fmtBytes(scObj.bytes)}（独享 ${fmtBytes(scObj.unique_bytes)}）· ${scObj.files.toLocaleString()} 项`,
+        });
+        renderMonthsTree();
+      });
+
+      const viewCb = row.querySelector(".subchat-check");
+      viewCb.addEventListener("change", () => {
+        if (state.selectedMonths.has(month)) {
+          state.selectedMonths.delete(month);
+          subs.forEach((s) => {
+            const k = `${month}|${s.kind}:${s.id}`;
+            if (k !== subKey) state.selectedMonthChats.set(k, s);
+          });
+        } else if (viewCb.checked) {
+          state.selectedMonthChats.set(subKey, scObj);
+          const allChecked = subs.length > 0 && subs.every((s) => state.selectedMonthChats.has(`${month}|${s.kind}:${s.id}`));
+          if (allChecked && mObj) {
+            subs.forEach((s) => state.selectedMonthChats.delete(`${month}|${s.kind}:${s.id}`));
+            state.selectedMonths.set(month, mObj);
+          }
+        } else {
+          state.selectedMonthChats.delete(subKey);
+        }
+        updateSelectionDock();
+        applyMonthsMultiView(mObj || months[0]);
+        renderMonthsTree();
+      });
+
+      const delSlot = row.querySelector(".month-del-slot");
+      const delCb = row.querySelector(".subchat-del-check");
+      delSlot.addEventListener("click", (e) => e.stopPropagation());
+      delCb.addEventListener("change", () => {
+        if (isMonthWholeMarkedDelete(month)) {
+          // Whole month was marked for deletion -> unchecking 1 subchat splits into all OTHER subchats
+          clearMonthDeletePlans(month);
+          subs.forEach((s) => {
+            if (!(s.kind === scObj.kind && s.id === scObj.id)) {
+              const entry = makeMonthChatPlanEntry(month, s, effFolders);
+              state.planItems.set(entry.key, entry);
+            }
+          });
+        } else if (delCb.checked) {
+          const entry = makeMonthChatPlanEntry(month, scObj, effFolders);
+          state.planItems.set(entry.key, entry);
+          clearExclusionsForPayload(entry.payload);
+          const delSet = getMonthSubMarkedDeleteSet(month);
+          if (subs.length > 0 && subs.every((s) => delSet.has(`${s.kind}:${s.id}`))) {
+            clearMonthDeletePlans(month);
+            const wholeEntry = makeMonthPlanEntry(month, mObj, effFolders);
+            state.planItems.set(wholeEntry.key, wholeEntry);
+            clearExclusionsForPayload(wholeEntry.payload);
+          }
+          state.gallery.folders = new Set(effFolders);
+          syncGalleryFolderCheckboxes();
+          pruneRedundantManualPicks();
+        } else {
+          removeSubchatDeletePlan(month, scObj.kind, scObj.id);
+        }
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        renderMonthsTree();
+      });
+    });
+    listEl.scrollTop = prevScrollTop;
+  }
+
+  async function loadSidebar() {
+    const listEl = document.getElementById("sidebarList");
+    const controls = document.getElementById("sidebarControls");
+    const tab = state.tab;
+    const chatReady = Boolean(state.overview?.chat_ready);
+    updateSidebarLegend();
+
+    if (tab === "months") {
+      controls.classList.remove("hidden");
+      document.querySelector(".search-wrap").classList.add("hidden");
+      document.querySelector(".control-row").classList.add("hidden");
+      await renderMonthsTree();
+      if (!state.activeView || (state.activeView.kind !== "disk" && state.activeView.kind !== "multi_months")) {
+        const first = (state.overview?.months || [])[0];
+        if (first) applyMonthsMultiView(first);
+      }
+      updateSelectionDock();
+      return;
+    }
+
+    if (!chatReady) {
+      controls.classList.add("hidden");
+      listEl.innerHTML = `
+        <div class="unlock-panel">
+          <h4>按群 / 好友对齐尚未解锁</h4>
+          <p>当前尚未在 <code>${escapeHtml(state.workPath || "工作目录")}</code> 生成解密快照。输入 16 位本地数据库密钥后，即可查看每个群聊和好友的图片/视频空间排行，并勾选定向清理（自动保护共用文件）。</p>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="btn btn-primary" id="inlineUnlockBtn">输入密钥解锁</button>
+            <button class="btn btn-subtle" id="inlineBrowseMonthBtn">先按月份看图</button>
+          </div>
+        </div>`;
+      document.getElementById("inlineUnlockBtn").onclick = () => openModal("analyzeModal");
+      document.getElementById("inlineBrowseMonthBtn").onclick = () => switchTab("months");
+      return;
+    }
+
+    if (tab === "orphans") {
+      controls.classList.add("hidden");
+      const ob = state.overview?.orphan_bytes || 0;
+      const oc = state.overview?.orphan_files || 0;
+      listEl.innerHTML = `
+        <div class="chat-row no-check active" id="orphanRow">
+          <div class="avatar" style="background:var(--c-orphan)">孤</div>
+          <div class="chat-main">
+            <div class="chat-name">未被任何消息引用的孤儿媒体</div>
+            <div class="chat-meta">通常来自已退群或已清空记录的会话</div>
+          </div>
+          <div class="chat-size">
+            <span class="chat-size-main">${fmtBytes(ob)}</span>
+            <span class="chat-size-sub">${oc.toLocaleString()} 项</span>
+          </div>
+        </div>`;
+      selectView({
+        kind: "orphan",
+        id: "all",
+        title: "孤儿未引用媒体",
+        sub: `共 ${oc.toLocaleString()} 个文件（${fmtBytes(ob)}），未被 nt_msg.db 现存消息引用`,
+      });
+      return;
+    }
+
+    // groups or friends
+    controls.classList.remove("hidden");
+    document.querySelector(".search-wrap").classList.remove("hidden");
+    document.querySelector(".control-row").classList.remove("hidden");
+    const q = document.getElementById("chatSearchInput").value.trim();
+    const sort = document.getElementById("chatSortSelect").value;
+    const folders = getSidebarFolders();
+    const params = new URLSearchParams({
+      mode: tab,
+      q,
+      sort,
+      folders: (folders.length ? folders : ALL_FOLDERS).join(","),
+    });
+
+    listEl.innerHTML = `<div class="empty-hint">加载会话排行...</div>`;
+    try {
+      const data = await apiGet(`/api/chats?${params}`);
+      state.chats = data.chats || [];
+      renderChatList();
+      const expectedKind = tab === "groups" ? "group" : "friend";
+      const validForTab = state.activeView && (
+        state.activeView.kind === expectedKind
+        || (state.activeView.kind === "multi_chats" && (
+          (state.activeView.wholeChats || []).some((k) => k.startsWith(`${expectedKind}:`))
+          || (state.activeView.chatMonths || []).some((k) => k.startsWith(`${expectedKind}:`))
+        ))
+      );
+      if (state.chats.length > 0 && !validForTab) {
+        const preferred = state.chats.find((c) => state.viewedChats.has(`${c.kind}:${c.id}`) || state.selectedChats.has(`${c.kind}:${c.id}`)) || state.chats[0];
+        applyChatsMultiView(preferred);
+      }
+    } catch (err) {
+      listEl.innerHTML = `<div class="empty-hint">加载失败：${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  /* ==================== Expandable Chat -> Months Tree (Groups / Friends) ==================== */
+  async function loadChatSubMonths(chat) {
+    const folders = getSidebarFolders();
+    const fKey = (folders.length ? folders : ALL_FOLDERS).join(",");
+    const chatKey = `${chat.kind}:${chat.id}`;
+    const cacheKey = `${chatKey}::${fKey}`;
+    if (state.chatMonthsCache.has(cacheKey)) return state.chatMonthsCache.get(cacheKey);
+    const data = await apiGet(`/api/chat-months?kind=${encodeURIComponent(chat.kind)}&id=${encodeURIComponent(chat.id)}&folders=${encodeURIComponent(fKey)}`);
+    const rows = data.months || [];
+    state.chatMonthsCache.set(cacheKey, rows);
+    return rows;
+  }
+
+  function isChatWholeMarkedDelete(kind, id) {
+    for (const entry of state.planItems.values()) {
+      const p = entry.payload;
+      if (p?.type === "chat" && p.kind === kind && p.id === id && (!p.months || p.months.length === 0)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getChatMarkedDeleteMonths(kind, id) {
+    const out = new Set();
+    for (const entry of state.planItems.values()) {
+      const p = entry.payload;
+      if (p?.type === "chat" && p.kind === kind && p.id === id && p.months?.length) {
+        p.months.forEach((m) => out.add(m));
+      } else if (p?.type === "month_chat" && p.kind === kind && p.id === id && p.month) {
+        out.add(p.month);
+      }
+    }
+    return out;
+  }
+
+  function clearChatDeletePlans(kind, id) {
+    const syncKey = `${kind}:${id}`;
+    for (const [k, entry] of Array.from(state.planItems.entries())) {
+      const p = entry.payload;
+      if ((p?.type === "chat" || p?.type === "month_chat") && p.kind === kind && p.id === id) {
+        state.planItems.delete(k);
+      }
+    }
+    state.selectedChats.delete(syncKey);
+    pruneOrphanExclusions();
+  }
+
+  function setChatDeleteScope(chat, monthsArr, folders) {
+    const syncKey = `${chat.kind}:${chat.id}`;
+    clearChatDeletePlans(chat.kind, chat.id);
+    if (monthsArr === null) {
+      state.selectedChats.set(syncKey, chat);
+      addChatToPlan(chat, [], folders, "all");
+      clearExclusionsForPayload({ type: "chat", kind: chat.kind, id: chat.id, months: [], folders, variant: "all" });
+    } else if (monthsArr.length > 0) {
+      state.selectedChats.set(syncKey, chat);
+      addChatToPlan(chat, monthsArr, folders, "all");
+      clearExclusionsForPayload({ type: "chat", kind: chat.kind, id: chat.id, months: monthsArr, folders, variant: "all" });
+    }
+  }
+
+  function applyChatsMultiView(fallbackChat) {
+    const expectedKind = state.tab === "friends" ? "friend" : "group";
+    const wholeChats = Array.from(state.viewedChats.entries()).filter(([k]) => k.startsWith(`${expectedKind}:`));
+    const subMonths = Array.from(state.viewedChatMonths.entries()).filter(([k]) => k.startsWith(`${expectedKind}:`));
+
+    if (wholeChats.length > 0 || subMonths.length > 0) {
+      const titleParts = [];
+      if (wholeChats.length) titleParts.push(`${wholeChats.length} 个完整${expectedKind === "group" ? "群聊" : "好友"}`);
+      if (subMonths.length) titleParts.push(`${subMonths.length} 个会话内月份`);
+      const detailLabels = [
+        ...wholeChats.slice(0, 3).map(([, c]) => c.name),
+        ...subMonths.slice(0, 3).map(([, s]) => `${s.chat.name} ${s.month}`),
+      ];
+      selectView({
+        kind: "multi_chats",
+        id: "multi_chats",
+        wholeChats: wholeChats.map(([k]) => k),
+        chatMonths: subMonths.map(([k]) => k),
+        title: `多选联合展示（${titleParts.join(" + ")}）`,
+        sub: detailLabels.join("、") + (wholeChats.length + subMonths.length > detailLabels.length ? " 等" : ""),
+      });
+      return;
+    }
+
+    if (fallbackChat) {
+      openChatView(fallbackChat);
+    }
+  }
+
+  function openChatView(chat) {
+    if (!chat) return;
+    selectView({
+      kind: chat.kind,
+      id: chat.id,
+      chat,
+      title: chat.name,
+      sub: `${chat.kind === "group" ? "群号" : "账号"} ${chat.qq_number || chat.id} · 总计 ${fmtBytes(chat.bytes)} · 独享可释放 ${fmtBytes(chat.unique_bytes)} · 共用受保护 MD5 ${chat.shared_md5s} 个`,
+    });
+    const activeKey = `${chat.kind}:${chat.id}`;
+    document.querySelectorAll("#sidebarList .chat-row").forEach((r) => {
+      r.classList.toggle("active", r.dataset.key === activeKey);
+    });
+  }
+
+  function renderChatList() {
+    const listEl = document.getElementById("sidebarList");
+    const prevScrollTop = listEl.scrollTop;
+    if (!state.chats.length) {
+      listEl.innerHTML = `<div class="empty-hint">没有匹配的会话记录。</div>`;
+      return;
+    }
+    const maxBytes = Math.max(1, ...state.chats.map((c) => c.bytes));
+    const folders = getSidebarFolders();
+    const effFolders = folders.length ? folders : ALL_FOLDERS.slice();
+    const fKey = effFolders.join(",");
+
+    listEl.innerHTML = state.chats.map((c) => {
+      const key = `${c.kind}:${c.id}`;
+      const viewWhole = state.viewedChats.has(key);
+      const viewSubCount = Array.from(state.viewedChatMonths.keys()).filter((k) => k.startsWith(`${key}|`)).length;
+      const delWhole = isChatWholeMarkedDelete(c.kind, c.id);
+      const delMonthsSet = getChatMarkedDeleteMonths(c.kind, c.id);
+      const delSubCount = delMonthsSet.size;
+      const active = (state.activeView?.kind === c.kind && state.activeView?.id === c.id)
+        || (state.activeView?.kind === "multi_chats" && (viewWhole || viewSubCount > 0));
+      const expanded = state.expandedChats.has(key);
+      const cachedMonths = expanded ? state.chatMonthsCache.get(`${key}::${fKey}`) : null;
+      const uniqPct = (c.unique_bytes / maxBytes * 100).toFixed(1);
+      const sharedPct = (Math.max(0, c.bytes - c.unique_bytes) / maxBytes * 100).toFixed(1);
+      const initial = (Array.from((c.name || "?").trim())[0] || "?").toUpperCase();
+
+      let subHtml = "";
+      if (expanded) {
+        if (!cachedMonths) {
+          subHtml = `<div class="month-sublist"><div class="subchat-hint">正在统计该会话各月占比...</div></div>`;
+        } else if (!cachedMonths.length) {
+          subHtml = `<div class="month-sublist"><div class="subchat-hint">该会话在所选目录下无媒体记录</div></div>`;
+        } else {
+          const viewInChat = viewWhole ? cachedMonths.length : viewSubCount;
+          const delInChat = delWhole ? cachedMonths.length : cachedMonths.filter((m) => delMonthsSet.has(m.month)).length;
+          const barHtml = cachedMonths.length > 1
+            ? `<div class="month-sublist-bar">
+                <span class="month-sublist-actions">
+                  <span>看 ${viewInChat}/${cachedMonths.length}</span>
+                  <button class="btn-text chatmonth-view-invert-btn" data-key="${escapeHtml(key)}" type="button">反选</button>
+                </span>
+                <span class="month-sublist-actions">
+                  <span style="color:var(--danger)">删 ${delInChat}/${cachedMonths.length}</span>
+                  <button class="btn-text btn-text-danger chatmonth-del-invert-btn" data-key="${escapeHtml(key)}" type="button">反选</button>
+                </span>
+              </div>`
+            : "";
+          subHtml = `<div class="month-sublist">${barHtml}` + cachedMonths.map((cm) => {
+            const subKey = `${key}|${cm.month}`;
+            const cmView = viewWhole || state.viewedChatMonths.has(subKey);
+            const cmDel = delWhole || delMonthsSet.has(cm.month);
+            const cmActive = state.activeView?.kind === "multi_chats"
+              && state.activeView.chatMonths?.length === 1
+              && state.activeView.chatMonths[0] === subKey
+              && !state.activeView.wholeChats?.length;
+            return `
+              <div class="subchat-row ${cmActive ? "active" : ""} ${cmDel ? "is-del" : ""}" data-subkey="${escapeHtml(subKey)}" data-chatkey="${escapeHtml(key)}" data-month="${escapeHtml(cm.month)}">
+                <input type="checkbox" class="chat-check chatmonth-view-check" data-subkey="${escapeHtml(subKey)}" title="蓝框：筛选查看该月" ${cmView ? "checked" : ""} />
+                <span class="subchat-tag group">月</span>
+                <span class="subchat-name" title="${escapeHtml(cm.month)} · ${cm.files} 项">${escapeHtml(cm.month)} <small style="color:var(--text-3);font-weight:400">· ${cm.files.toLocaleString()} 项</small></span>
+                <span class="subchat-size">${fmtBytes(cm.bytes)}</span>
+                <label class="month-del-slot ${cmDel ? "is-checked" : ""}" title="红框：标记/取消删除该会话此月份">
+                  <input type="checkbox" class="del-check chatmonth-del-check" data-subkey="${escapeHtml(subKey)}" ${cmDel ? "checked" : ""} />
+                </label>
+              </div>`;
+          }).join("") + `</div>`;
+        }
+      }
+
+      return `
+        <div class="month-group-wrap">
+          <div class="chat-row month-row-grid ${active ? "active" : ""} ${delWhole || delSubCount > 0 ? "is-del" : ""}" data-key="${escapeHtml(key)}">
+            <button class="month-expand-btn ${expanded ? "expanded" : ""}" data-expand-chat="${escapeHtml(key)}" title="展开该会话各月占比" type="button">
+              <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="m9 18 6-6-6-6"/></svg>
+            </button>
+            <input type="checkbox" class="chat-check chat-view-check" data-key="${escapeHtml(key)}" title="蓝框：筛选查看该会话" ${viewWhole ? "checked" : ""} />
+            <div class="avatar" style="width:28px;height:28px;font-size:11.5px;background:${hashColor(c.id)}">${escapeHtml(initial)}</div>
+            <div class="chat-main">
+              <div class="chat-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</div>
+              <div class="chat-meta">${escapeHtml(c.qq_number || c.id)} · 独享 ${fmtBytes(c.unique_bytes)}</div>
+              <div class="chat-bar-wrap" title="深色为该会话独享可释放，浅色为与其他会话共用（清理时自动保护）">
+                <div class="chat-bar-uniq" style="width:${uniqPct}%"></div>
+                <div class="chat-bar-shared" style="width:${sharedPct}%"></div>
+              </div>
+            </div>
+            <div class="chat-size">
+              <span class="chat-size-main">${fmtBytes(c.bytes)}</span>
+              <span class="chat-size-sub">${c.files.toLocaleString()} 项</span>
+            </div>
+            <label class="month-del-slot ${delWhole || delSubCount > 0 ? "is-checked" : ""}" title="红框：标记/取消该会话全部月份加入清理计划">
+              <input type="checkbox" class="del-check chat-del-check" data-key="${escapeHtml(key)}" ${delWhole ? "checked" : ""} />
+            </label>
+          </div>
+          ${subHtml}
+        </div>`;
+    }).join("");
+
+    // Tri-state indeterminate on partially selected blue (view) and red (delete) parent checkboxes
+    listEl.querySelectorAll(".chat-view-check").forEach((cb) => {
+      const key = cb.dataset.key;
+      const isWhole = state.viewedChats.has(key);
+      const hasSub = Array.from(state.viewedChatMonths.keys()).some((k) => k.startsWith(`${key}|`));
+      cb.indeterminate = !isWhole && hasSub;
+    });
+    listEl.querySelectorAll(".chat-del-check").forEach((cb) => {
+      const key = cb.dataset.key;
+      const [ck, cid] = key.split(":");
+      const isWholeDel = isChatWholeMarkedDelete(ck, cid);
+      const hasSubDel = getChatMarkedDeleteMonths(ck, cid).size > 0;
+      cb.indeterminate = !isWholeDel && hasSubDel;
+    });
+
+    // Bind expand buttons
+    listEl.querySelectorAll(".month-expand-btn[data-expand-chat]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.expandChat;
+        const chat = state.chats.find((c) => `${c.kind}:${c.id}` === key);
+        if (!chat) return;
+        if (state.expandedChats.has(key)) {
+          state.expandedChats.delete(key);
+          renderChatList();
+        } else {
+          state.expandedChats.add(key);
+          renderChatList();
+          try {
+            await loadChatSubMonths(chat);
+            renderChatList();
+          } catch (err) {
+            showToast(`展开失败：${err.message}`);
+          }
+        }
+      });
+    });
+
+    // Bind per-chat VIEW invert button (blue)
+    listEl.querySelectorAll(".chatmonth-view-invert-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.key;
+        const chat = state.chats.find((c) => `${c.kind}:${c.id}` === key);
+        const monthsList = state.chatMonthsCache.get(`${key}::${fKey}`) || [];
+        if (!chat || !monthsList.length) return;
+        const wasWhole = state.viewedChats.has(key);
+        const curSet = new Set();
+        if (wasWhole) monthsList.forEach((m) => curSet.add(`${key}|${m.month}`));
+        else {
+          for (const k of state.viewedChatMonths.keys()) {
+            if (k.startsWith(`${key}|`)) curSet.add(k);
+          }
+        }
+        state.viewedChats.delete(key);
+        for (const k of Array.from(state.viewedChatMonths.keys())) {
+          if (k.startsWith(`${key}|`)) state.viewedChatMonths.delete(k);
+        }
+        const nextMonths = monthsList.filter((m) => !curSet.has(`${key}|${m.month}`));
+        if (nextMonths.length === monthsList.length) {
+          state.viewedChats.set(key, chat);
+        } else {
+          nextMonths.forEach((m) => state.viewedChatMonths.set(`${key}|${m.month}`, { ...m, chat }));
+        }
+        applyChatsMultiView(chat);
+        renderChatList();
+      });
+    });
+
+    // Bind per-chat DELETE invert button (red)
+    listEl.querySelectorAll(".chatmonth-del-invert-btn").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const key = btn.dataset.key;
+        const chat = state.chats.find((c) => `${c.kind}:${c.id}` === key);
+        const monthsList = state.chatMonthsCache.get(`${key}::${fKey}`) || [];
+        if (!chat || !monthsList.length) return;
+        const wasWholeDel = isChatWholeMarkedDelete(chat.kind, chat.id);
+        const curDel = wasWholeDel ? new Set(monthsList.map((m) => m.month)) : getChatMarkedDeleteMonths(chat.kind, chat.id);
+        const nextMonths = monthsList.map((m) => m.month).filter((ym) => !curDel.has(ym));
+        if (nextMonths.length === monthsList.length) {
+          setChatDeleteScope(chat, null, effFolders);
+        } else {
+          setChatDeleteScope(chat, nextMonths, effFolders);
+        }
+        pruneRedundantManualPicks();
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        renderChatList();
+      });
+    });
+
+    // Bind 1st-level chat rows: click, blue view checkbox, red delete checkbox
+    listEl.querySelectorAll(".chat-row[data-key]").forEach((row) => {
+      const key = row.dataset.key;
+      const chat = state.chats.find((c) => `${c.kind}:${c.id}` === key);
+      if (!chat) return;
+      row.addEventListener("click", (e) => {
+        if (e.target.closest(".month-expand-btn") || e.target.closest(".month-del-slot") || e.target.classList.contains("chat-check")) return;
+        openChatView(chat);
+        renderChatList();
+      });
+
+      const viewCb = row.querySelector(".chat-view-check");
+      viewCb.addEventListener("change", () => {
+        for (const k of Array.from(state.viewedChatMonths.keys())) {
+          if (k.startsWith(`${key}|`)) state.viewedChatMonths.delete(k);
+        }
+        if (viewCb.checked) state.viewedChats.set(key, chat);
+        else state.viewedChats.delete(key);
+        applyChatsMultiView(chat);
+        renderChatList();
+      });
+
+      const delSlot = row.querySelector(".month-del-slot");
+      const delCb = row.querySelector(".chat-del-check");
+      delSlot.addEventListener("click", (e) => e.stopPropagation());
+      delCb.addEventListener("change", () => {
+        if (delCb.checked) {
+          state.gallery.folders = new Set(effFolders);
+          syncGalleryFolderCheckboxes();
+          setChatDeleteScope(chat, null, effFolders);
+          pruneRedundantManualPicks();
+          if (state.activeView?.kind === chat.kind && state.activeView?.id === chat.id) {
+            loadGallery(false);
+          } else {
+            openChatView(chat);
+          }
+        } else {
+          clearChatDeletePlans(chat.kind, chat.id);
+        }
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        renderChatList();
+      });
+    });
+
+    // Bind 2nd-level chat-month rows: click, blue view checkbox, red delete checkbox
+    listEl.querySelectorAll(".subchat-row[data-chatkey]").forEach((row) => {
+      const subKey = row.dataset.subkey;
+      const chatKey = row.dataset.chatkey;
+      const ym = row.dataset.month;
+      const chat = state.chats.find((c) => `${c.kind}:${c.id}` === chatKey);
+      const monthsList = state.chatMonthsCache.get(`${chatKey}::${fKey}`) || [];
+      const cmObj = monthsList.find((m) => m.month === ym);
+      if (!chat || !cmObj) return;
+
+      row.addEventListener("click", (e) => {
+        if (e.target.closest(".month-del-slot") || e.target.classList.contains("chat-check")) return;
+        selectView({
+          kind: "multi_chats",
+          id: subKey,
+          wholeChats: [],
+          chatMonths: [subKey],
+          singleChatObj: chat,
+          singleMonthObj: cmObj,
+          title: `${chat.name} · ${ym}`,
+          sub: `${chat.kind === "group" ? "群聊" : "好友"} · 该月占用 ${fmtBytes(cmObj.bytes)}（独享 ${fmtBytes(cmObj.unique_bytes)}）· ${cmObj.files.toLocaleString()} 项`,
+        });
+        renderChatList();
+      });
+
+      const viewCb = row.querySelector(".chatmonth-view-check");
+      viewCb.addEventListener("change", () => {
+        if (state.viewedChats.has(chatKey)) {
+          state.viewedChats.delete(chatKey);
+          monthsList.forEach((m) => {
+            const k = `${chatKey}|${m.month}`;
+            if (k !== subKey) state.viewedChatMonths.set(k, { ...m, chat });
+          });
+        } else if (viewCb.checked) {
+          state.viewedChatMonths.set(subKey, { ...cmObj, chat });
+          const allChecked = monthsList.length > 0 && monthsList.every((m) => state.viewedChatMonths.has(`${chatKey}|${m.month}`));
+          if (allChecked) {
+            monthsList.forEach((m) => state.viewedChatMonths.delete(`${chatKey}|${m.month}`));
+            state.viewedChats.set(chatKey, chat);
+          }
+        } else {
+          state.viewedChatMonths.delete(subKey);
+        }
+        applyChatsMultiView(chat);
+        renderChatList();
+      });
+
+      const delSlot = row.querySelector(".month-del-slot");
+      const delCb = row.querySelector(".chatmonth-del-check");
+      delSlot.addEventListener("click", (e) => e.stopPropagation());
+      delCb.addEventListener("change", () => {
+        if (isChatWholeMarkedDelete(chat.kind, chat.id)) {
+          // Parent chat was whole-selected for delete -> unchecking 1 month splits into all OTHER months
+          const others = monthsList.map((m) => m.month).filter((x) => x !== ym);
+          setChatDeleteScope(chat, others, effFolders);
+        } else if (delCb.checked) {
+          const cur = getChatMarkedDeleteMonths(chat.kind, chat.id);
+          cur.add(ym);
+          const nextArr = Array.from(cur);
+          if (monthsList.length > 0 && monthsList.every((m) => cur.has(m.month))) {
+            setChatDeleteScope(chat, null, effFolders);
+          } else {
+            setChatDeleteScope(chat, nextArr, effFolders);
+          }
+          state.gallery.folders = new Set(effFolders);
+          syncGalleryFolderCheckboxes();
+          pruneRedundantManualPicks();
+        } else {
+          const cur = getChatMarkedDeleteMonths(chat.kind, chat.id);
+          cur.delete(ym);
+          setChatDeleteScope(chat, Array.from(cur), effFolders);
+        }
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        renderChatList();
+      });
+    });
+
+    listEl.scrollTop = prevScrollTop;
+  }
+
+  function variantLabel(v) {
+    return v === "ori" ? "仅原图" : v === "thumb" ? "仅缩略图" : "原图+缩略图";
+  }
+
+  function matchVariantClient(fileVariant, wanted) {
+    if (wanted === "ori") return fileVariant === "ori";
+    if (wanted === "thumb") return String(fileVariant || "").startsWith("thumb");
+    return true;
+  }
+
+  function itemMatchesPlanPayload(item, p, useActiveViewFallback = true) {
+    if (!item || !p || p.type === "files") return false;
+    const itemMonth = item.month || "未分月";
+    const folders = p.folders || ALL_FOLDERS;
+    if (!folders.includes(item.folder)) return false;
+    if (!matchVariantClient(item.variant, p.variant || "all")) return false;
+    const v = useActiveViewFallback ? state.activeView : null;
+
+    if (p.type === "month") {
+      return itemMonth === p.month;
+    }
+    if (p.type === "orphans") {
+      const months = p.months || [];
+      if (months.length && !months.includes(itemMonth)) return false;
+      return item.shared_count === 0 || v?.kind === "orphan" || item._originViewKind === "orphan";
+    }
+    if (p.type === "chat") {
+      const months = p.months || [];
+      if (months.length && !months.includes(itemMonth)) return false;
+      const key = `${p.kind}:${p.id}`;
+      const inView = v && v.kind === p.kind && v.id === p.id;
+      const inOrigin = item._originChatKey === key;
+      const inSrc = (item.sources || []).some((s) => s.kind === p.kind && s.id === p.id);
+      return Boolean(inView || inOrigin || inSrc);
+    }
+    if (p.type === "month_chat") {
+      if (itemMonth !== p.month) return false;
+      if (p.kind === "orphan") {
+        return item.shared_count === 0;
+      }
+      const key = `${p.kind}:${p.id}`;
+      const tok = `${p.month}|${key}`;
+      const inView = v?.kind === "multi_months" && (v.monthChats || []).includes(tok);
+      const inOrigin = item._originChatKey === key;
+      const inSrc = (item.sources || []).some((s) => s.kind === p.kind && s.id === p.id);
+      return Boolean(inView || inOrigin || inSrc);
+    }
+    return false;
+  }
+
+  function isItemCoveredByBulkPlan(item, useActiveViewFallback = true) {
+    if (!item) return false;
+    for (const entry of state.planItems.values()) {
+      if (itemMatchesPlanPayload(item, entry.payload, useActiveViewFallback)) return true;
+    }
+    return false;
+  }
+
+  function pruneOrphanExclusions() {
+    for (const [rel, item] of Array.from(state.excludedFiles.entries())) {
+      if (!isItemCoveredByBulkPlan(item, false)) {
+        state.excludedFiles.delete(rel);
+      }
+    }
+  }
+
+  function clearExclusionsForPayload(p) {
+    for (const [rel, item] of Array.from(state.excludedFiles.entries())) {
+      if (itemMatchesPlanPayload(item, p, false)) {
+        state.excludedFiles.delete(rel);
+      }
+    }
+  }
+
+  function getExcludedInCurrentView() {
+    const entries = buildCurrentViewPlanEntries();
+    if (!entries.length || state.excludedFiles.size === 0) return [];
+    const matched = [];
+    for (const [rel, item] of state.excludedFiles.entries()) {
+      if (entries.some((e) => itemMatchesPlanPayload(item, e.payload, false))) {
+        matched.push(rel);
+      }
+    }
+    return matched;
+  }
+
+  function isItemSelected(item) {
+    if (!item) return false;
+    if (state.pickedFiles.has(item.rel)) return true;
+    if (isItemCoveredByBulkPlan(item, true) && !state.excludedFiles.has(item.rel)) return true;
+    return false;
+  }
+
+  function syncManualPlanEntry() {
+    if (state.pickedFiles.size > 0) {
+      let sumBytes = 0;
+      state.pickedFiles.forEach((it) => { sumBytes += it.bytes || 0; });
+      state.planItems.set("__manual_files__", {
+        key: "__manual_files__",
+        tag: "选",
+        tagCls: "friend",
+        title: `手动单选 ${state.pickedFiles.size} 个文件`,
+        scope: "逐张勾选的指定媒体文件",
+        estBytes: sumBytes,
+        payload: { type: "files", rels: Array.from(state.pickedFiles.keys()) },
+      });
+    } else {
+      state.planItems.delete("__manual_files__");
+    }
+  }
+
+  function syncVisibleCardSelections() {
+    const grid = document.getElementById("galleryGrid");
+    if (!grid) return;
+    grid.querySelectorAll(".media-card").forEach((card) => {
+      const idx = Number(card.dataset.idx);
+      const item = state.gallery.items[idx];
+      if (!item) return;
+      const sel = isItemSelected(item);
+      card.classList.toggle("is-selected", sel);
+      const cb = card.querySelector(".card-select-cb");
+      if (cb) cb.checked = sel;
+    });
+    updateLightboxSelectBtn();
+  }
+
+  function setItemSelected(item, wantSelected, silent = false) {
+    if (!item) return;
+    const covered = isItemCoveredByBulkPlan(item, true);
+    if (wantSelected) {
+      if (covered) {
+        state.excludedFiles.delete(item.rel);
+        state.pickedFiles.delete(item.rel);
+      } else {
+        state.pickedFiles.set(item.rel, item);
+      }
+    } else {
+      state.pickedFiles.delete(item.rel);
+      if (covered) {
+        const v = state.activeView;
+        const snapshot = {
+          ...item,
+          _originViewKind: v?.kind || "",
+          _originChatKey: (v && (v.kind === "group" || v.kind === "friend")) ? `${v.kind}:${v.id}` : "",
+        };
+        state.excludedFiles.set(item.rel, snapshot);
+      }
+    }
+    if (!silent) {
+      syncManualPlanEntry();
+      syncVisibleCardSelections();
+      updateSelectionDock();
+      renderInspectorActions();
+    }
+  }
+
+  function addPlanItem(entry) {
+    state.planItems.set(entry.key, entry);
+    if (state.tab === "months") renderMonthsTree();
+    else if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderInspectorActions();
+  }
+
+  function removePlanItem(key) {
+    const it = state.planItems.get(key);
+    state.planItems.delete(key);
+    if (key === "__manual_files__") {
+      state.pickedFiles.clear();
+    }
+    if (it && it.chatSyncKey) {
+      // Only uncheck sidebar chat if no other plan entry targets that chat
+      const stillHas = Array.from(state.planItems.values()).some((x) => x.chatSyncKey === it.chatSyncKey);
+      if (!stillHas) state.selectedChats.delete(it.chatSyncKey);
+    }
+    pruneOrphanExclusions();
+    if (state.tab === "months") renderMonthsTree();
+    else if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderInspectorActions();
+  }
+
+  function addChatToPlan(chat, months, folders, variant) {
+    const syncKey = `${chat.kind}:${chat.id}`;
+    const mKey = months.length ? months.slice().sort().join(",") : "ALL";
+    const fKey = folders.slice().sort().join(",");
+    const planKey = `chat|${syncKey}|${mKey}|${fKey}|${variant}`;
+    const mDesc = months.length ? `${months.length} 个月` : "全部月份";
+    addPlanItem({
+      key: planKey,
+      chatSyncKey: syncKey,
+      tag: chat.kind === "group" ? "群" : "友",
+      tagCls: chat.kind,
+      title: chat.name,
+      scope: `${mDesc} · ${folders.join(", ")} · ${variantLabel(variant)}`,
+      estBytes: months.length ? 0 : (chat.unique_bytes || 0),
+      payload: {
+        type: "chat",
+        kind: chat.kind,
+        id: chat.id,
+        name: chat.name,
+        months,
+        folders,
+        variant,
+      },
+    });
+  }
+
+  function removeChatFromPlan(syncKey) {
+    for (const [k, v] of Array.from(state.planItems.entries())) {
+      if (v.chatSyncKey === syncKey) state.planItems.delete(k);
+    }
+    pruneOrphanExclusions();
+    syncVisibleCardSelections();
+  }
+
+  function buildCurrentViewPlanEntries() {
+    const v = state.activeView;
+    if (!v) return [];
+    const folders = getGalleryFoldersList();
+    if (!folders.length) return [];
+    const variant = (state.gallery.variant === "ori" || state.gallery.variant === "thumb") ? state.gallery.variant : "all";
+    const fKey = folders.slice().sort().join(",");
+
+    if (v.kind === "group" || v.kind === "friend") {
+      const months = state.gallery.selectedMonths === null ? [] : Array.from(state.gallery.selectedMonths);
+      const mKey = months.length ? months.slice().sort().join(",") : "ALL";
+      const syncKey = `${v.kind}:${v.id}`;
+      return [{
+        key: `chat|${syncKey}|${mKey}|${fKey}|${variant}`,
+        chatSyncKey: syncKey,
+        tag: v.kind === "group" ? "群" : "友",
+        tagCls: v.kind,
+        title: v.title,
+        scope: `${months.length ? `${months.length} 个月` : "全部月份"} · ${folders.join(", ")} · ${variantLabel(variant)}`,
+        estBytes: state.gallery.uniqueBytes || 0,
+        payload: { type: "chat", kind: v.kind, id: v.id, name: v.title, months, folders, variant },
+      }];
+    }
+
+    if (v.kind === "orphan") {
+      const months = state.gallery.selectedMonths === null ? [] : Array.from(state.gallery.selectedMonths);
+      const mKey = months.length ? months.slice().sort().join(",") : "ALL";
+      return [{
+        key: `orphans|${mKey}|${fKey}|${variant}`,
+        tag: "孤",
+        tagCls: "orphan",
+        title: "孤儿未引用媒体",
+        scope: `${months.length ? `${months.length} 个月` : "全部月份"} · ${folders.join(", ")} · ${variantLabel(variant)}`,
+        estBytes: state.gallery.totalBytes || 0,
+        payload: { type: "orphans", months, folders, variant },
+      }];
+    }
+
+    if (v.kind === "disk") {
+      return [{
+        key: `month|${v.id}|${fKey}|${variant}`,
+        tag: "月",
+        tagCls: "group",
+        title: `${v.id} 整月媒体`,
+        scope: `${folders.join(", ")} · ${variantLabel(variant)}`,
+        estBytes: state.gallery.totalBytes || 0,
+        payload: { type: "month", month: v.id, folders, variant },
+      }];
+    }
+
+    if (v.kind === "multi_months") {
+      const entries = [];
+      (v.wholeMonths || []).forEach((m) => {
+        const mObj = state.selectedMonths.get(m);
+        let est = 0;
+        if (mObj) folders.forEach((f) => { est += mObj[f] || 0; });
+        entries.push({
+          key: `month|${m}|${fKey}|${variant}`,
+          tag: "月",
+          tagCls: "group",
+          title: `${m} 整月媒体`,
+          scope: `${folders.join(", ")} · ${variantLabel(variant)}`,
+          estBytes: est,
+          payload: { type: "month", month: m, folders, variant },
+        });
+      });
+      (v.monthChats || []).forEach((tok) => {
+        const [mp, cp] = tok.split("|");
+        const [ck, cid] = cp.split(":");
+        const scObj = state.selectedMonthChats.get(tok) || v.singleSubObj;
+        const scName = scObj ? scObj.name : cid;
+        entries.push({
+          key: `month_chat|${tok}|${fKey}|${variant}`,
+          tag: ck === "group" ? "群" : ck === "friend" ? "友" : "孤",
+          tagCls: ck,
+          title: `${mp} · ${scName}`,
+          scope: `${folders.join(", ")} · ${variantLabel(variant)}`,
+          estBytes: scObj ? (scObj.unique_bytes || scObj.bytes || 0) : 0,
+          payload: { type: "month_chat", month: mp, kind: ck, id: cid, name: scName, folders, variant },
+        });
+      });
+      return entries;
+    }
+
+    if (v.kind === "multi_chats") {
+      const entries = [];
+      (v.wholeChats || []).forEach((ckey) => {
+        const [ck, cid] = ckey.split(":");
+        const cObj = state.viewedChats.get(ckey) || state.chats.find((c) => `${c.kind}:${c.id}` === ckey);
+        const cname = cObj ? cObj.name : cid;
+        entries.push({
+          key: `chat|${ckey}|ALL|${fKey}|${variant}`,
+          chatSyncKey: ckey,
+          tag: ck === "group" ? "群" : "友",
+          tagCls: ck,
+          title: cname,
+          scope: `全部月份 · ${folders.join(", ")} · ${variantLabel(variant)}`,
+          estBytes: cObj ? (cObj.unique_bytes || 0) : 0,
+          payload: { type: "chat", kind: ck, id: cid, name: cname, months: [], folders, variant },
+        });
+      });
+      // Group chatMonths by chatKey into clean per-chat entries
+      const byChat = new Map();
+      (v.chatMonths || []).forEach((tok) => {
+        const [ckey, ym] = tok.split("|");
+        if (!byChat.has(ckey)) byChat.set(ckey, []);
+        byChat.get(ckey).push(ym);
+      });
+      byChat.forEach((mList, ckey) => {
+        const [ck, cid] = ckey.split(":");
+        const cObj = v.singleChatObj && `${v.singleChatObj.kind}:${v.singleChatObj.id}` === ckey
+          ? v.singleChatObj
+          : state.chats.find((c) => `${c.kind}:${c.id}` === ckey)
+            || state.viewedChatMonths.get(`${ckey}|${mList[0]}`)?.chat;
+        const cname = cObj ? cObj.name : cid;
+        const sortedM = mList.slice().sort();
+        entries.push({
+          key: `chat|${ckey}|${sortedM.join(",")}|${fKey}|${variant}`,
+          chatSyncKey: ckey,
+          tag: ck === "group" ? "群" : "友",
+          tagCls: ck,
+          title: cname,
+          scope: `${sortedM.length} 个月 · ${folders.join(", ")} · ${variantLabel(variant)}`,
+          estBytes: sortedM.length === 1 && v.singleMonthObj ? (v.singleMonthObj.unique_bytes || v.singleMonthObj.bytes || 0) : 0,
+          payload: { type: "chat", kind: ck, id: cid, name: cname, months: sortedM, folders, variant },
+        });
+      });
+      return entries;
+    }
+
+    return [];
+  }
+
+  function isPlanEntryCovered(targetEntry) {
+    if (state.planItems.has(targetEntry.key)) return true;
+    const tp = targetEntry.payload;
+    if (!tp) return false;
+    const tFolders = tp.folders || ALL_FOLDERS;
+    const tMonths = tp.months || [];
+    const tVariant = tp.variant || "all";
+
+    for (const existing of state.planItems.values()) {
+      const ep = existing.payload;
+      if (!ep || ep.type !== tp.type) continue;
+      const eFolders = ep.folders || ALL_FOLDERS;
+      const eMonths = ep.months || [];
+      const eVariant = ep.variant || "all";
+
+      const sameTarget =
+        (tp.type === "chat" && ep.kind === tp.kind && ep.id === tp.id)
+        || (tp.type === "month" && ep.month === tp.month)
+        || (tp.type === "month_chat" && ep.month === tp.month && ep.kind === tp.kind && ep.id === tp.id)
+        || (tp.type === "orphans");
+      if (!sameTarget) continue;
+
+      const foldersCovered = tFolders.every((f) => eFolders.includes(f));
+      const variantCovered = eVariant === "all" || eVariant === tVariant;
+      const monthsCovered = eMonths.length === 0 || (tMonths.length > 0 && tMonths.every((m) => eMonths.includes(m)));
+      if (foldersCovered && variantCovered && monthsCovered) return true;
+    }
+    return false;
+  }
+
+  function removeCoveredPlanEntries(targetEntries) {
+    for (const te of targetEntries) {
+      if (state.planItems.has(te.key)) {
+        removePlanItem(te.key);
+        continue;
+      }
+      const tp = te.payload;
+      if (!tp) continue;
+      for (const [k, existing] of Array.from(state.planItems.entries())) {
+        const ep = existing.payload;
+        if (!ep || ep.type !== tp.type) continue;
+        const sameTarget =
+          (tp.type === "chat" && ep.kind === tp.kind && ep.id === tp.id)
+          || (tp.type === "month" && ep.month === tp.month)
+          || (tp.type === "month_chat" && ep.month === tp.month && ep.kind === tp.kind && ep.id === tp.id)
+          || (tp.type === "orphans");
+        if (!sameTarget) continue;
+        // Shrink folders if existing entry covers extra folders outside the current filter, else remove whole entry
+        const remainingFolders = (ep.folders || ALL_FOLDERS).filter((f) => !(tp.folders || []).includes(f));
+        if (remainingFolders.length > 0 && remainingFolders.length < (ep.folders || ALL_FOLDERS).length) {
+          ep.folders = remainingFolders;
+          const mDesc = (ep.months || []).length ? `${ep.months.length} 个月` : "全部月份";
+          existing.scope = ep.type === "month" || ep.type === "month_chat"
+            ? `${remainingFolders.join(", ")} · ${variantLabel(ep.variant || "all")}`
+            : `${mDesc} · ${remainingFolders.join(", ")} · ${variantLabel(ep.variant || "all")}`;
+        } else {
+          removePlanItem(k);
+        }
+      }
+    }
+    pruneOrphanExclusions();
+    if (state.tab === "months") renderMonthsTree();
+    else if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderInspectorActions();
+  }
+
+  function renderInspectorActions() {
+    const el = document.getElementById("inspectorActions");
+    const v = state.activeView;
+    if (!v) {
+      el.innerHTML = "";
+      return;
+    }
+    const entries = buildCurrentViewPlanEntries();
+    if (!entries.length) {
+      el.innerHTML = `<button class="btn btn-subtle" disabled>请先勾选媒体类型</button>`;
+      return;
+    }
+    const allInPlan = entries.every((e) => isPlanEntryCovered(e));
+    const viewExcludedRels = getExcludedInCurrentView();
+    const exclCount = viewExcludedRels.length;
+    const pickedCount = state.pickedFiles.size;
+    const label = allInPlan
+      ? `🗑 已加入清理 ✓${exclCount ? `（当前视图排除 ${exclCount} 张）` : ""}`
+      : entries.length > 1
+        ? `🗑 全选当前 ${entries.length} 项加入清理`
+        : "🗑 全选当前类型加入清理";
+
+    const extraBtns = [];
+    if (exclCount > 0) {
+      extraBtns.push(`<button class="btn btn-ghost" id="clearExclBtn" type="button" title="恢复当前视图中手动取消勾选保留的文件">恢复已排除 (${exclCount})</button>`);
+    }
+    if (pickedCount > 0) {
+      extraBtns.push(`<button class="btn btn-ghost" id="clearPickedBtn" type="button" title="清空逐张勾选的单张文件">清空单选 (${pickedCount})</button>`);
+    }
+
+    el.innerHTML = `
+      ${extraBtns.join("")}
+      <button class="btn ${allInPlan ? "btn-danger" : "btn-danger-outline"}" id="toggleActivePlanBtn" type="button">${label}</button>`;
+
+    const clearExclBtn = document.getElementById("clearExclBtn");
+    if (clearExclBtn) {
+      clearExclBtn.onclick = () => {
+        viewExcludedRels.forEach((rel) => state.excludedFiles.delete(rel));
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        showToast("已恢复当前视图排除保留的文件");
+      };
+    }
+    const clearPickedBtn = document.getElementById("clearPickedBtn");
+    if (clearPickedBtn) {
+      clearPickedBtn.onclick = () => {
+        state.pickedFiles.clear();
+        syncManualPlanEntry();
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        showToast("已清空单张勾选");
+      };
+    }
+    document.getElementById("toggleActivePlanBtn").onclick = () => {
+      if (allInPlan) {
+        removeCoveredPlanEntries(entries);
+        showToast("已取消当前筛选全选");
+      } else {
+        entries.forEach((e) => {
+          // Replace narrower same-target entries to avoid duplicate plan rows when expanding folder selection
+          const tp = e.payload;
+          if (tp && tp.type === "chat") {
+            for (const [k, ex] of Array.from(state.planItems.entries())) {
+              const ep = ex.payload;
+              if (ep && ep.type === "chat" && ep.kind === tp.kind && ep.id === tp.id
+                && (ep.variant || "all") === (tp.variant || "all")
+                && JSON.stringify((ep.months || []).slice().sort()) === JSON.stringify((tp.months || []).slice().sort())) {
+                state.planItems.delete(k);
+              }
+            }
+          }
+          state.planItems.set(e.key, e);
+          if (e.chatSyncKey && v.chat) state.selectedChats.set(e.chatSyncKey, v.chat);
+          clearExclusionsForPayload(e.payload);
+        });
+        // Remove redundant manual picks that are now covered by the bulk rule
+        for (const [rel, item] of Array.from(state.pickedFiles.entries())) {
+          if (isItemCoveredByBulkPlan(item, true)) state.pickedFiles.delete(rel);
+        }
+        syncManualPlanEntry();
+        if (state.tab === "groups" || state.tab === "friends") renderChatList();
+        else if (state.tab === "months") renderMonthsTree();
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        showToast("已全选当前筛选类型加入清理，可在卡片左上角逐张取消保留");
+      }
+    };
+  }
+
+  function renderPlanCartList() {
+    const listEl = document.getElementById("planCartList");
+    if (state.planItems.size === 0) {
+      listEl.innerHTML = `<div class="empty-hint" style="padding:14px">清理计划为空</div>`;
+      return;
+    }
+    const exclNote = state.excludedFiles.size > 0
+      ? `<div class="cart-item" style="background:var(--accent-soft);border-color:transparent">
+          <span class="subchat-tag group">留</span>
+          <div class="cart-item-main">
+            <div class="cart-item-title">单张微调排除保留 ${state.excludedFiles.size} 个文件</div>
+            <div class="cart-item-sub">生成计划时将自动跳过你取消勾选的这些文件</div>
+          </div>
+          <button class="cart-remove-btn" id="cartClearExclBtn" title="清空所有排除列表" type="button">&times;</button>
+        </div>`
+      : "";
+    listEl.innerHTML = Array.from(state.planItems.values()).map((it) => `
+      <div class="cart-item">
+        <span class="subchat-tag ${escapeHtml(it.tagCls || "")}">${escapeHtml(it.tag || "项")}</span>
+        <div class="cart-item-main">
+          <div class="cart-item-title" title="${escapeHtml(it.title)}">${escapeHtml(it.title)}</div>
+          <div class="cart-item-sub">${escapeHtml(it.scope)}${it.estBytes > 0 ? ` · 约 ${fmtBytes(it.estBytes)}` : ""}</div>
+        </div>
+        <button class="cart-remove-btn" data-remove-key="${escapeHtml(it.key)}" title="移出计划" type="button">&times;</button>
+      </div>`).join("") + exclNote;
+
+    listEl.querySelectorAll(".cart-remove-btn[data-remove-key]").forEach((btn) => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        removePlanItem(btn.dataset.removeKey);
+      });
+    });
+    const exclBtn = document.getElementById("cartClearExclBtn");
+    if (exclBtn) {
+      exclBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.excludedFiles.clear();
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        if (state.tab === "groups" || state.tab === "friends") renderChatList();
+        else if (state.tab === "months") renderMonthsTree();
+      });
+    }
+  }
+
+  function updateSelectionDock() {
+    const dock = document.getElementById("selectionDock");
+    const count = state.planItems.size;
+    if (count === 0) {
+      dock.classList.add("hidden");
+      document.getElementById("planCartPopover").classList.add("hidden");
+      return;
+    }
+    dock.classList.remove("hidden");
+    let estBytes = 0;
+    const typeCounts = { chat: 0, month: 0, month_chat: 0, orphans: 0, files: 0 };
+    state.planItems.forEach((it) => {
+      estBytes += it.estBytes || 0;
+      const t = it.payload?.type;
+      if (t === "files") typeCounts.files += (it.payload.rels || []).length;
+      else if (t && t in typeCounts) typeCounts[t]++;
+    });
+    const parts = [];
+    if (typeCounts.chat) parts.push(`${typeCounts.chat} 个会话`);
+    if (typeCounts.month) parts.push(`${typeCounts.month} 个整月`);
+    if (typeCounts.month_chat) parts.push(`${typeCounts.month_chat} 个月内会话`);
+    if (typeCounts.orphans) parts.push(`${typeCounts.orphans} 项孤儿`);
+    if (typeCounts.files) parts.push(`单选 ${typeCounts.files} 文件`);
+    if (state.excludedFiles.size) parts.push(`排除保留 ${state.excludedFiles.size} 张`);
+    document.getElementById("dockCount").textContent = `清理计划 · ${count} 项`;
+    document.getElementById("dockMeta").textContent = `${parts.join(" + ")}${estBytes > 0 ? ` · 约 ${fmtBytes(estBytes)}` : ""}（点此展开明细）`;
+    renderPlanCartList();
+  }
+
+  function selectView(view) {
+    state.activeView = view;
+    state.gallery.offset = 0;
+    state.gallery.items = [];
+    state.gallery.selectedMonths = null; // Reset month multi-select to All when switching chats
+    document.getElementById("inspectorTitle").textContent = view.title;
+    document.getElementById("inspectorSub").textContent = view.sub;
+    const hideMonthPicker = view.kind === "disk" || view.kind === "multi_months" || view.kind === "multi_chats";
+    document.getElementById("monthPickerWrap").classList.toggle("hidden", hideMonthPicker);
+    document.getElementById("monthPickerPopover").classList.add("hidden");
+    renderInspectorActions();
+    loadGallery(false);
+  }
+
+  async function jumpToSourceChat(src) {
+    if (!src || (src.kind !== "group" && src.kind !== "friend")) return;
+    closeLightbox();
+    const targetTab = src.kind === "group" ? "groups" : "friends";
+    state.tab = targetTab;
+    document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === targetTab));
+    await loadSidebar();
+    const matched = state.chats.find((c) => c.kind === src.kind && c.id === src.id);
+    if (matched) {
+      selectView({
+        kind: matched.kind,
+        id: matched.id,
+        chat: matched,
+        title: matched.name,
+        sub: `${matched.kind === "group" ? "群号" : "账号"} ${matched.qq_number || matched.id} · 总计 ${fmtBytes(matched.bytes)} · 独享可释放 ${fmtBytes(matched.unique_bytes)} · 共用受保护 MD5 ${matched.shared_md5s} 个`,
+      });
+      renderChatList();
+      const row = document.querySelector(`.chat-row[data-key="${CSS.escape(`${matched.kind}:${matched.id}`)}"]`);
+      row?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    } else {
+      selectView({
+        kind: src.kind,
+        id: src.id,
+        chat: src,
+        title: src.name,
+        sub: `${src.kind === "group" ? "群号" : "账号"} ${src.qq_number || src.id}`,
+      });
+    }
+  }
+
+  function disconnectGalleryObserver() {
+    if (galleryObserver) {
+      galleryObserver.disconnect();
+      galleryObserver = null;
+    }
+  }
+
+  function setupGalleryObserver() {
+    disconnectGalleryObserver();
+    const sentinel = document.getElementById("gallerySentinel");
+    const scrollRoot = document.getElementById("galleryScroll");
+    if (!sentinel || !scrollRoot || typeof IntersectionObserver === "undefined") return;
+    galleryObserver = new IntersectionObserver((entries) => {
+      if (entries.some((e) => e.isIntersecting) && !state.gallery.loading && state.gallery.items.length < state.gallery.total) {
+        state.gallery.offset = state.gallery.items.length;
+        loadGallery(true);
+      }
+    }, { root: scrollRoot, rootMargin: "340px 0px" });
+    galleryObserver.observe(sentinel);
+  }
+
+  function createMediaCardElement(item, idx, showSourceStrip) {
+    const card = document.createElement("div");
+    const selected = isItemSelected(item);
+    card.className = `media-card${selected ? " is-selected" : ""}`;
+    card.dataset.idx = String(idx);
+
+    const mediaUrl = `/api/media?rel=${encodeURIComponent(item.rel)}`;
+    const thumbUrl = `${mediaUrl}&thumb=1`;
+    const dispExt = (item.real_ext || item.ext || "").toLowerCase();
+    const isAnimImg = item.media_kind === "image" && (Boolean(item.is_animated) || dispExt === ".gif");
+    let thumbHtml = "";
+    let gifHoverSrc = "";
+
+    if (item.media_kind === "image") {
+      if (isAnimImg) {
+        const gMode = state.settings.gifMode;
+        const withinLimit = canAutoplayGif(item.bytes);
+        if (gMode === "auto" && withinLimit) {
+          thumbHtml = `<img loading="lazy" decoding="async" src="${mediaUrl}" alt="${escapeHtml(item.name)}" />`;
+        } else {
+          const hint = gMode === "hover" ? "GIF · 悬停播" : gMode === "static" ? "GIF · 点开播" : "GIF · 超上限";
+          if (gMode === "hover" && withinLimit) gifHoverSrc = mediaUrl;
+          thumbHtml = `
+            <img class="gif-cover-img" loading="lazy" decoding="async" src="${thumbUrl}" alt="${escapeHtml(item.name)}" />
+            <span class="gif-paused-pill">${hint}</span>`;
+        }
+      } else {
+        thumbHtml = `<img loading="lazy" decoding="async" src="${thumbUrl}" alt="${escapeHtml(item.name)}" />`;
+      }
+    } else if (item.media_kind === "video") {
+      const extLabel = (item.ext || ".mp4").replace(".", "").toUpperCase();
+      const vMode = state.settings.videoMode;
+      const allowAuto = canAutoplayVideo(item.bytes);
+      const canInlineAuto = vMode === "inline" && allowAuto;
+      const canHoverAuto = vMode === "hover" && allowAuto;
+      const pillText = !allowAuto && vMode !== "poster"
+        ? `${extLabel} · 超上限，点开播放`
+        : canHoverAuto
+          ? `${extLabel} · 悬停预览`
+          : `${extLabel} · 点开播放`;
+      thumbHtml = `
+        <div class="video-poster" data-video-src="${mediaUrl}" data-video-auto="${canInlineAuto ? "1" : "0"}" data-video-hover="${canHoverAuto ? "1" : "0"}">
+          <img class="video-poster-img" loading="lazy" decoding="async" src="${thumbUrl}" alt="${escapeHtml(item.name)}" onerror="this.style.display='none'" />
+          <div class="video-overlay-ui">
+            <div class="video-play-ring" aria-hidden="true">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="8 5 19 12 8 19 8 5"/></svg>
+            </div>
+            <span class="video-ext-pill">${escapeHtml(pillText)}</span>
+          </div>
+          ${canInlineAuto ? `<span class="video-live-dot">预览</span>` : ""}
+        </div>`;
+    } else if (item.media_kind === "audio") {
+      const defStatus = "点击试听语音";
+      thumbHtml = `
+        <div class="audio-thumb">
+          <button class="audio-play-btn" type="button" title="直接试听该语音">${PLAY_SVG}</button>
+          <div class="audio-wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          <span class="audio-card-status" data-default-text="${defStatus}">${defStatus}</span>
+          <div class="audio-card-progress"><i></i></div>
+        </div>`;
+    } else {
+      thumbHtml = `<div class="media-placeholder"><strong>${escapeHtml((item.ext || item.folder).toUpperCase())}</strong><span>${escapeHtml(item.name.slice(0, 20))}</span></div>`;
+    }
+
+    const badgeMap = {
+      ori: ["原图", "ori"],
+      thumb_0: ["缩略 _0", ""],
+      thumb_720: ["缩略 _720", ""],
+      thumb: ["缩略图", ""],
+      video: ["视频", "video"],
+      video_thumb: ["视频封面", ""],
+      emoji: ["表情", "emoji"],
+      file: ["文件", ""],
+      ptt: ["语音", "ptt"],
+    };
+    const [bLabel, bCls] = badgeMap[item.variant] || [item.folder, ""];
+    const sharedBadge = item.shared_count > 1
+      ? `<span class="badge-tr" title="同时被 ${item.shared_count} 个会话引用，按会话清理时自动保护">🔒 ×${item.shared_count}</span>`
+      : "";
+
+    const rawExt = (item.real_ext || item.ext || "").replace(/^\./, "").toUpperCase();
+    const origExt = (item.ext || "").replace(/^\./, "").toUpperCase();
+    const extCls = rawExt === "GIF" || item.is_animated ? "is-gif"
+      : item.media_kind === "video" ? "is-video"
+      : item.media_kind === "audio" ? "is-audio" : "";
+    const extTip = rawExt && origExt && rawExt !== origExt
+      ? `实际格式 ${rawExt}（磁盘原后缀 .${origExt.toLowerCase()}）`
+      : `文件类型 .${rawExt.toLowerCase()}`;
+    const extHtml = rawExt
+      ? `<span class="media-ext ${extCls}" title="${escapeHtml(extTip)}">${escapeHtml(rawExt)}</span>`
+      : `<span></span>`;
+
+    let sourceHtml = "";
+    if (showSourceStrip) {
+      const srcs = item.sources || [];
+      const srcTotal = item.sources_total || srcs.length;
+      if (srcs.length > 0) {
+        const primary = srcs[0];
+        const tag = primary.kind === "group" ? "群" : "友";
+        const more = srcTotal > 1 ? `<span class="media-source-more">+${srcTotal - 1}</span>` : "";
+        const tip = "来自：" + srcs.map((s) => `${s.kind === "group" ? "群" : "友"} ${s.name}`).join("、") + (srcTotal > srcs.length ? ` 等共 ${srcTotal} 个会话` : "") + "（点击跳转该会话）";
+        sourceHtml = `
+          <div class="media-source clickable" data-jump-src="1" title="${escapeHtml(tip)}">
+            <span class="subchat-tag ${primary.kind}">${tag}</span>
+            <span class="media-source-name">${escapeHtml(primary.name)}</span>
+            ${more}
+          </div>`;
+      } else {
+        sourceHtml = `
+          <div class="media-source is-orphan" title="未被 nt_msg.db 现存消息引用（孤儿文件）">
+            <span class="subchat-tag orphan">孤</span>
+            <span class="media-source-name">未归属 / 孤儿</span>
+          </div>`;
+      }
+    }
+
+    card.innerHTML = `
+      <div class="media-thumb">
+        <label class="card-select-wrap" title="勾选/取消该文件（支持 Shift 连选）">
+          <input type="checkbox" class="card-select-cb" ${selected ? "checked" : ""} />
+        </label>
+        ${thumbHtml}
+        <span class="badge-tl ${bCls}">${escapeHtml(bLabel)}</span>
+        ${sharedBadge}
+      </div>
+      <div class="media-foot">
+        <span class="media-size">${fmtBytes(item.bytes)}</span>
+        ${extHtml}
+        <span class="media-month">${escapeHtml(item.month || fmtDate(item.mtime))}</span>
+      </div>
+      ${sourceHtml}`;
+
+    // Single-file selection checkbox (supports Shift+Click range selection)
+    const selWrap = card.querySelector(".card-select-wrap");
+    const selCb = card.querySelector(".card-select-cb");
+    selWrap.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (e.target === selWrap) {
+        e.preventDefault();
+        selCb.checked = !selCb.checked;
+        selCb.dispatchEvent(new Event("change"));
+      }
+    });
+    selCb.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (e.shiftKey && state.lastPickedIdx >= 0 && state.lastPickedIdx < state.gallery.items.length) {
+        const want = selCb.checked;
+        const lo = Math.min(state.lastPickedIdx, idx);
+        const hi = Math.max(state.lastPickedIdx, idx);
+        for (let k = lo; k <= hi; k++) {
+          setItemSelected(state.gallery.items[k], want, true);
+        }
+        state.lastPickedIdx = idx;
+        syncManualPlanEntry();
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+      }
+    });
+    selCb.addEventListener("change", () => {
+      state.lastPickedIdx = idx;
+      setItemSelected(item, selCb.checked);
+    });
+
+    // Hover preview for videos in hover mode
+    if (item.media_kind === "video") {
+      const poster = card.querySelector(".video-poster");
+      if (poster?.dataset.videoHover === "1") {
+        let hoverTimer = null;
+        card.addEventListener("mouseenter", () => {
+          clearTimeout(hoverTimer);
+          hoverTimer = setTimeout(() => {
+            if (state.lightboxIndex < 0) startInlineVideo(poster);
+          }, 160);
+        });
+        card.addEventListener("mouseleave", () => {
+          clearTimeout(hoverTimer);
+          stopInlineVideo(poster);
+        });
+      }
+    }
+
+    // Hover preview for GIFs in hover mode
+    if (gifHoverSrc) {
+      const img = card.querySelector(".gif-cover-img");
+      const pill = card.querySelector(".gif-paused-pill");
+      let gifTimer = null;
+      card.addEventListener("mouseenter", () => {
+        clearTimeout(gifTimer);
+        gifTimer = setTimeout(() => {
+          if (img) img.src = gifHoverSrc;
+          if (pill) pill.style.display = "none";
+        }, 120);
+      });
+      card.addEventListener("mouseleave", () => {
+        clearTimeout(gifTimer);
+        if (img) img.src = thumbUrl;
+        if (pill) pill.style.display = "";
+      });
+    }
+
+    // Inline audio play button
+    if (item.media_kind === "audio") {
+      const playBtn = card.querySelector(".audio-play-btn");
+      playBtn?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        toggleGridAudioPlay(item, card);
+      });
+    }
+
+    const srcEl = card.querySelector("[data-jump-src]");
+    if (srcEl && item.sources?.length) {
+      srcEl.addEventListener("click", (e) => {
+        e.stopPropagation();
+        jumpToSourceChat(item.sources[0]);
+      });
+    }
+    card.addEventListener("click", () => openLightbox(idx));
+    return card;
+  }
+
+  function shouldShowSourceStrip(v) {
+    if (!state.overview?.chat_ready || !v) return false;
+    if (v.kind === "disk" || v.kind === "multi_months") return true;
+    if (v.kind === "multi_chats") {
+      const chatKeys = new Set([
+        ...(v.wholeChats || []),
+        ...(v.chatMonths || []).map((t) => t.split("|")[0]),
+      ]);
+      return chatKeys.size > 1;
+    }
+    return false;
+  }
+
+  function rerenderLoadedGallery() {
+    const grid = document.getElementById("galleryGrid");
+    const v = state.activeView;
+    if (!grid || !v || !state.gallery.items.length) return;
+    const showSourceStrip = shouldShowSourceStrip(v);
+    teardownMediaElements(grid);
+    grid.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    state.gallery.items.forEach((item, idx) => {
+      frag.appendChild(createMediaCardElement(item, idx, showSourceStrip));
+    });
+    grid.appendChild(frag);
+    setupVideoObserver();
+  }
+
+  async function loadGallery(append) {
+    const v = state.activeView;
+    const grid = document.getElementById("galleryGrid");
+    const footer = document.getElementById("galleryFooter");
+    const scrollEl = document.getElementById("galleryScroll");
+    if (!v) return;
+
+    if (append && state.gallery.loading) return;
+
+    if (!append) {
+      gallerySeq += 1;
+      state.lastPickedIdx = -1;
+      disconnectGalleryObserver();
+      if (galleryAbort) {
+        galleryAbort.abort();
+        galleryAbort = null;
+      }
+      teardownMediaElements(grid);
+      state.gallery.offset = 0;
+      if (scrollEl) scrollEl.scrollTop = 0;
+      grid.innerHTML = `<div class="empty-hint" style="grid-column:1/-1">正在读取媒体文件...</div>`;
+      footer.innerHTML = "";
+    }
+    const reqSeq = gallerySeq;
+
+    const foldersList = getGalleryFoldersList();
+    if (foldersList.length === 0) {
+      disconnectGalleryObserver();
+      grid.innerHTML = `<div class="empty-hint" style="grid-column:1/-1">请至少勾选一个媒体类型（Pic / Video / Emoji / File / Ptt）。</div>`;
+      footer.innerHTML = "";
+      return;
+    }
+
+    let monthParam = "All";
+    let monthChatsParam = "";
+    let chatsParam = "";
+    let chatMonthsParam = "";
+    if (v.kind === "disk") {
+      monthParam = v.id;
+    } else if (v.kind === "multi_months") {
+      monthParam = (v.wholeMonths || []).join(",");
+      monthChatsParam = (v.monthChats || []).join(",");
+    } else if (v.kind === "multi_chats") {
+      chatsParam = (v.wholeChats || []).join(",");
+      chatMonthsParam = (v.chatMonths || []).join(",");
+    } else {
+      monthParam = getEffectiveMonthParam();
+      if (monthParam === "__NONE__") {
+        disconnectGalleryObserver();
+        grid.innerHTML = `<div class="empty-hint" style="grid-column:1/-1">未勾选任何月份，请在右上角「月份」多选框中选择月份。</div>`;
+        footer.innerHTML = "";
+        return;
+      }
+    }
+
+    const params = new URLSearchParams({
+      kind: v.kind,
+      id: v.id || "",
+      folder: foldersList.join(","),
+      month: monthParam,
+      month_chats: monthChatsParam,
+      chats: chatsParam,
+      chat_months: chatMonthsParam,
+      variant: state.gallery.variant,
+      sort: state.gallery.sort,
+      offset: String(state.gallery.offset),
+      limit: String(state.gallery.limit),
+    });
+
+    const controller = new AbortController();
+    if (!append) galleryAbort = controller;
+    state.gallery.loading = true;
+    if (append) {
+      const stEl = document.querySelector("#gallerySentinel .sentinel-text");
+      if (stEl) stEl.textContent = `正在自动加载更多（已显示 ${state.gallery.items.length} / ${state.gallery.total.toLocaleString()} 项）...`;
+    }
+
+    try {
+      const data = await apiGet(`/api/chat-media?${params}`, controller.signal);
+      if (reqSeq !== gallerySeq) return;
+      state.gallery.total = data.total;
+      state.gallery.totalBytes = data.total_bytes;
+      state.gallery.uniqueBytes = data.unique_bytes;
+
+      if (!append) {
+        state.gallery.items = data.items || [];
+        updateGalleryFolderBadges(data.folder_counts);
+        if (v.kind !== "disk" && v.kind !== "multi_months" && v.kind !== "multi_chats") {
+          state.gallery.monthStats = data.month_stats || [];
+          renderMonthPicker();
+        }
+        teardownMediaElements(grid);
+        grid.innerHTML = "";
+      } else {
+        state.gallery.items = state.gallery.items.concat(data.items || []);
+      }
+
+      if (!state.gallery.items.length) {
+        disconnectGalleryObserver();
+        grid.innerHTML = `<div class="empty-hint" style="grid-column:1/-1">当前筛选条件下没有媒体文件。</div>`;
+        footer.innerHTML = "";
+        return;
+      }
+
+      const showSourceStrip = shouldShowSourceStrip(v);
+      const startIdx = append ? state.gallery.items.length - (data.items || []).length : 0;
+      const frag = document.createDocumentFragment();
+      (data.items || []).forEach((item, i) => {
+        frag.appendChild(createMediaCardElement(item, startIdx + i, showSourceStrip));
+      });
+      grid.appendChild(frag);
+      setupVideoObserver();
+
+      const loaded = state.gallery.items.length;
+      if (loaded < state.gallery.total) {
+        footer.innerHTML = `
+          <div class="gallery-sentinel" id="gallerySentinel">
+            <span class="sentinel-text">向下滑动自动加载更多（已显示 ${loaded} / ${state.gallery.total.toLocaleString()} 项 · 共 ${fmtBytes(state.gallery.totalBytes)}）</span>
+            <button class="btn btn-mini" id="loadMoreBtn" type="button">立即加载</button>
+          </div>`;
+        document.getElementById("loadMoreBtn").onclick = () => {
+          if (state.gallery.loading) return;
+          state.gallery.offset = state.gallery.items.length;
+          loadGallery(true);
+        };
+        setupGalleryObserver();
+      } else {
+        disconnectGalleryObserver();
+        footer.innerHTML = `<span class="empty-hint" style="padding:8px">已显示全部 ${state.gallery.total.toLocaleString()} 项（合计 ${fmtBytes(state.gallery.totalBytes)}）</span>`;
+      }
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      if (!append) {
+        grid.innerHTML = `<div class="empty-hint" style="grid-column:1/-1">读取失败：${escapeHtml(err.message)}</div>`;
+      } else {
+        showToast(`加载更多失败：${err.message}`);
+      }
+    } finally {
+      if (!append && galleryAbort === controller) galleryAbort = null;
+      if (reqSeq === gallerySeq) state.gallery.loading = false;
+    }
+  }
+
+  /* ==================== Lightbox & Modals ==================== */
+  function updateLightboxSelectBtn() {
+    const btn = document.getElementById("lbToggleSelectBtn");
+    if (!btn || state.lightboxIndex < 0) return;
+    const item = state.gallery.items[state.lightboxIndex];
+    if (!item) return;
+    const sel = isItemSelected(item);
+    btn.classList.toggle("is-selected", sel);
+    btn.textContent = sel ? "☑ 已标记待删" : "☐ 标记删除";
+  }
+
+  function openLightbox(idx) {
+    if (idx < 0 || idx >= state.gallery.items.length) return;
+    state.lightboxIndex = idx;
+    const item = state.gallery.items[idx];
+    const lb = document.getElementById("lightbox");
+    const stage = document.getElementById("lbStage");
+    const meta = document.getElementById("lbMeta");
+    const sourcesEl = document.getElementById("lbSources");
+    const url = `/api/media?rel=${encodeURIComponent(item.rel)}`;
+
+    stopGridAudio();
+    stopAllInlineVideos();
+    teardownMediaElements(stage);
+
+    if (item.media_kind === "image") {
+      stage.innerHTML = `<img src="${url}" alt="${escapeHtml(item.name)}" />`;
+    } else if (item.media_kind === "video") {
+      const auto = shouldLightboxAutoplayVideo(item.bytes);
+      stage.innerHTML = `<video controls ${auto ? "autoplay" : ""} preload="${auto ? "auto" : "metadata"}" poster="${url}&thumb=1" src="${url}"></video>`;
+    } else if (item.media_kind === "audio") {
+      const audioUrl = `/api/audio?rel=${encodeURIComponent(item.rel)}`;
+      const auto = Boolean(state.settings.audioAutoplay);
+      stage.innerHTML = `
+        <div class="lb-audio-card">
+          <div class="lb-audio-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+              <line x1="12" x2="12" y1="19" y2="22"/>
+            </svg>
+          </div>
+          <div class="lb-audio-title">${escapeHtml(item.rel)}</div>
+          <div class="lb-audio-sub" id="lbAudioStatus">正在解码语音文件（支持 QQ SILK v3 / AMR / MP3 / WAV）...</div>
+          <audio class="lb-audio-el" id="lbAudioEl" controls ${auto ? "autoplay" : ""} preload="auto" src="${audioUrl}"></audio>
+          <div class="lb-audio-actions">
+            <a class="btn btn-primary" href="${audioUrl}&download=1">导出可播音频</a>
+            <a class="btn btn-subtle" href="${url}" target="_blank">下载原始文件</a>
+          </div>
+        </div>`;
+      const aud = document.getElementById("lbAudioEl");
+      const stEl = document.getElementById("lbAudioStatus");
+      aud?.addEventListener("loadedmetadata", () => {
+        if (stEl) {
+          const durTxt = Number.isFinite(aud.duration) ? `时长 ${fmtClock(aud.duration)} · ` : "";
+          stEl.textContent = `${durTxt}解码就绪，支持自由拖动进度条`;
+        }
+      });
+      aud?.addEventListener("error", async () => {
+        if (!stEl) return;
+        try {
+          const r = await fetch(audioUrl);
+          const d = await r.json();
+          stEl.textContent = d.error || "音频解码失败，请尝试下载原文件。";
+        } catch {
+          stEl.textContent = "音频解码失败或文件已损坏。";
+        }
+      });
+    } else {
+      stage.innerHTML = `<div style="color:#fff;text-align:center"><p>${escapeHtml(item.rel)}</p><a class="btn btn-primary" href="${url}" target="_blank">下载 / 打开文件</a></div>`;
+    }
+
+    const shareTxt = item.shared_count > 1 ? ` · 🔒 被 ${item.shared_count} 个会话共用` : "";
+    const extBadge = (item.real_ext || item.ext) ? ` · ${(item.real_ext || item.ext).replace(/^\./, "").toUpperCase()}` : "";
+    meta.textContent = `${item.rel} · ${fmtBytes(item.bytes)}${extBadge} · ${fmtDate(item.mtime)}${shareTxt}`;
+
+    if (state.overview?.chat_ready) {
+      const srcs = item.sources || [];
+      const srcTotal = item.sources_total || srcs.length;
+      sourcesEl.classList.remove("hidden");
+      if (srcs.length > 0) {
+        const chipsHtml = srcs.map((s, si) => `
+          <button class="lb-source-chip" data-src-idx="${si}" type="button" title="点击跳转到该会话">
+            <span class="subchat-tag ${s.kind}">${s.kind === "group" ? "群" : "友"}</span>
+            <span>${escapeHtml(s.name)}</span>
+          </button>`).join("");
+        const extra = srcTotal > srcs.length ? `<span class="lb-source-label">等共 ${srcTotal} 个会话</span>` : "";
+        sourcesEl.innerHTML = `<span class="lb-source-label">来源：</span>${chipsHtml}${extra}`;
+        sourcesEl.querySelectorAll(".lb-source-chip").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const s = srcs[Number(btn.dataset.srcIdx)];
+            if (s) jumpToSourceChat(s);
+          });
+        });
+      } else {
+        sourcesEl.innerHTML = `<span class="lb-source-label">来源：</span><span class="lb-source-chip is-static"><span class="subchat-tag orphan">孤</span><span>未被现存消息引用（孤儿文件）</span></span>`;
+      }
+    } else {
+      sourcesEl.classList.add("hidden");
+      sourcesEl.innerHTML = "";
+    }
+
+    document.getElementById("lbCopyPathBtn").onclick = () => {
+      const full = `${state.overview?.snapshot?.ntqq || document.getElementById("ntqqPathLabel").textContent}\\nt_data\\${item.rel.replaceAll("/", "\\")}`;
+      navigator.clipboard?.writeText(full);
+      showToast("已复制文件完整路径");
+    };
+    document.getElementById("lbToggleSelectBtn").onclick = () => {
+      setItemSelected(item, !isItemSelected(item));
+    };
+    updateLightboxSelectBtn();
+    lb.classList.remove("hidden");
+  }
+
+  function closeLightbox() {
+    const stage = document.getElementById("lbStage");
+    teardownMediaElements(stage);
+    document.getElementById("lightbox").classList.add("hidden");
+    stage.innerHTML = "";
+    state.lightboxIndex = -1;
+    setupVideoObserver();
+  }
+
+  function openModal(id) { document.getElementById(id).classList.remove("hidden"); }
+  function closeModal(id) { document.getElementById(id).classList.add("hidden"); }
+
+  function switchTab(tab) {
+    state.tab = tab;
+    document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tab));
+    updateSelectionDock();
+    loadSidebar();
+  }
+
+  async function runAnalyze() {
+    const key = document.getElementById("passphraseInput").value.trim();
+    const hmac = document.getElementById("hmacSelect").value;
+    const errBox = document.getElementById("analyzeErrorBox");
+    const logBox = document.getElementById("analyzeLogBox");
+    const btn = document.getElementById("startAnalyzeBtn");
+    errBox.classList.add("hidden");
+
+    if (key.length !== 16) {
+      errBox.textContent = "密钥长度必须为 16 位字符。";
+      errBox.classList.remove("hidden");
+      return;
+    }
+    btn.disabled = true;
+    logBox.classList.remove("hidden");
+    logBox.textContent = "正在提交分析任务...\n";
+
+    try {
+      await apiPost("/api/analyze", { key, hmac });
+      document.getElementById("passphraseInput").value = "";
+      pollAnalyzeJob();
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+      btn.disabled = false;
+    }
+  }
+
+  async function pollAnalyzeJob() {
+    clearTimeout(state.analyzeTimer);
+    try {
+      const st = await apiGet("/api/status");
+      updateQqStatus(Boolean(st.qq_running));
+      const job = st.analyze_job || {};
+      const logBox = document.getElementById("analyzeLogBox");
+      const errBox = document.getElementById("analyzeErrorBox");
+      const btn = document.getElementById("startAnalyzeBtn");
+      if (job.logs?.length) {
+        logBox.textContent = job.logs.join("\n");
+        logBox.scrollTop = logBox.scrollHeight;
+      }
+      if (job.running) {
+        state.analyzeTimer = setTimeout(pollAnalyzeJob, 1200);
+        return;
+      }
+      btn.disabled = false;
+      if (job.status === "done") {
+        showToast("数据库解密与会话对齐完成！");
+        state.monthChatsCache.clear();
+        state.chatMonthsCache.clear();
+        await initData();
+        switchTab("groups");
+        setTimeout(() => closeModal("analyzeModal"), 600);
+      } else if (job.status === "failed") {
+        errBox.textContent = job.error || "分析失败，请确认密钥与 QQ 已关闭。";
+        errBox.classList.remove("hidden");
+      }
+    } catch (err) {
+      state.analyzeTimer = setTimeout(pollAnalyzeJob, 2000);
+    }
+  }
+
+  function renderPlanModal(res) {
+    document.getElementById("planErrorBox").classList.add("hidden");
+    document.getElementById("planSuccessBox").classList.add("hidden");
+    document.getElementById("confirmDeleteBtn").disabled = res.file_count === 0 || state.qqRunning;
+
+    const thirdTile = res.plan_kind === "orphans"
+      ? `<div class="stat-tile"><span>清理模式</span><strong>孤儿未引用</strong></div>`
+      : res.plan_kind === "months" && !res.protected_shared_md5s
+        ? `<div class="stat-tile"><span>清理模式</span><strong>按月筛选</strong></div>`
+        : `<div class="stat-tile"><span>已自动保护共用 MD5</span><strong>${(res.protected_shared_md5s || 0).toLocaleString()} 个</strong></div>`;
+
+    document.getElementById("planStats").innerHTML = `
+      <div class="stat-tile"><span>预计删除文件</span><strong>${res.file_count.toLocaleString()} 个</strong></div>
+      <div class="stat-tile"><span>预计释放空间</span><strong>${fmtBytes(res.total_bytes)}</strong></div>
+      ${thirdTile}`;
+
+    document.getElementById("planProtectBanner").textContent = res.banner ||
+      `安全校验通过：已跳过 ${(res.protected_shared_md5s || 0).toLocaleString()} 个被其他未选中群聊/好友引用的共享 MD5 文件，不会影响其他会话显示，且绝不触碰文字数据库。`;
+    document.getElementById("planCsvPath").textContent = res.csv_path;
+
+    const tbody = document.getElementById("planTableBody");
+    if (!res.sample.length) {
+      tbody.innerHTML = `<tr><td colspan="4" class="empty-hint">当前筛选范围内没有可删除的文件。</td></tr>`;
+    } else {
+      tbody.innerHTML = res.sample.map((s) => `
+        <tr>
+          <td>${s.is_image ? `<img class="plan-mini-img" loading="lazy" src="/api/media?rel=${encodeURIComponent(s.rel)}&thumb=1" />` : "—"}</td>
+          <td>${escapeHtml(s.folder)}</td>
+          <td style="font-family:var(--font-mono);font-size:11px;word-break:break-all">${escapeHtml(s.rel)}</td>
+          <td class="num">${fmtBytes(s.bytes)}</td>
+        </tr>`).join("");
+    }
+    openModal("planModal");
+  }
+
+  async function openMediaPlanPreview(payload, triggerBtn) {
+    const oldText = triggerBtn ? triggerBtn.textContent : "";
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "正在生成预览...";
+    }
+    try {
+      const res = await apiPost("/api/plan-media", payload);
+      renderPlanModal(res);
+    } catch (err) {
+      showToast(`生成计划失败：${err.message}`);
+    } finally {
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = oldText;
+      }
+    }
+  }
+
+  async function openPlanPreview() {
+    const btn = document.getElementById("generatePlanBtn");
+    const items = Array.from(state.planItems.values()).map((it) => it.payload);
+    if (!items.length) {
+      showToast("清理计划为空，请先加入至少一项。");
+      return;
+    }
+    btn.disabled = true;
+    btn.textContent = "正在计算统一安全计划...";
+
+    try {
+      const res = await apiPost("/api/plan-unified", {
+        items,
+        exclude_rels: Array.from(state.excludedFiles.keys()),
+      });
+      document.getElementById("planCartPopover").classList.add("hidden");
+      renderPlanModal(res);
+    } catch (err) {
+      showToast(`生成计划失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "生成清理预览 (Dry-Run)";
+    }
+  }
+
+  async function applyDelete() {
+    const btn = document.getElementById("confirmDeleteBtn");
+    const errBox = document.getElementById("planErrorBox");
+    const okBox = document.getElementById("planSuccessBox");
+    errBox.classList.add("hidden");
+    okBox.classList.add("hidden");
+    btn.disabled = true;
+    btn.textContent = "正在安全删除...";
+    try {
+      const res = await apiPost("/api/delete", { confirm: true });
+      okBox.textContent = `清理完成！已删除 ${res.deleted_files.toLocaleString()} 个文件，共释放 ${fmtBytes(res.deleted_bytes)}。审计日志：${res.log_path}`;
+      okBox.classList.remove("hidden");
+      state.planItems.clear();
+      state.pickedFiles.clear();
+      state.excludedFiles.clear();
+      state.selectedChats.clear();
+      state.viewedChats.clear();
+      state.viewedChatMonths.clear();
+      state.chatMonthsCache.clear();
+      state.selectedMonths.clear();
+      state.selectedMonthChats.clear();
+      state.monthChatsCache.clear();
+      updateSelectionDock();
+      await initData();
+      if (state.activeView) await loadGallery(false);
+      showToast(`已释放 ${fmtBytes(res.deleted_bytes)}`);
+    } catch (err) {
+      errBox.textContent = err.message;
+      errBox.classList.remove("hidden");
+      btn.disabled = false;
+    } finally {
+      btn.textContent = "确认执行物理删除";
+    }
+  }
+
+  function renderIndexProgress(prog) {
+    const box = document.getElementById("indexProgressBox");
+    const bar = document.getElementById("storageBar");
+    const legend = document.getElementById("categoryLegend");
+    const stageEl = document.getElementById("indexProgressStage");
+    const pctEl = document.getElementById("indexProgressPct");
+    const fillEl = document.getElementById("indexProgressFill");
+    const detailEl = document.getElementById("indexProgressDetail");
+
+    const pct = Math.max(0, Math.min(100, Number(prog?.percent || 0)));
+    const elapsed = Number(prog?.elapsed_sec || 0);
+    const stage = prog?.stage_label || "正在建立索引...";
+    const detail = prog?.detail || "正在扫描本地目录与对齐聊天记录...";
+
+    box?.classList.remove("hidden");
+    bar?.classList.add("hidden");
+    legend?.classList.add("hidden");
+
+    if (stageEl) stageEl.textContent = stage;
+    if (pctEl) pctEl.textContent = `${pct.toFixed(0)}%${elapsed > 0 ? ` · ${elapsed.toFixed(1)}s` : ""}`;
+    if (fillEl) fillEl.style.width = `${Math.max(2, pct).toFixed(1)}%`;
+    if (detailEl) detailEl.textContent = detail;
+
+    if (prog?.bytes_scanned > 0) {
+      document.getElementById("totalBytesLabel").textContent = fmtBytes(prog.bytes_scanned);
+    }
+    if (prog?.files_scanned > 0) {
+      document.getElementById("totalFilesLabel").textContent = prog.phase === "chat"
+        ? `${prog.files_scanned.toLocaleString()} 个文件 · 正在对齐会话引用...`
+        : `已扫描 ${prog.files_scanned.toLocaleString()} 个文件...`;
+    }
+
+    const listEl = document.getElementById("sidebarList");
+    if (listEl && (!state.overview || prog?.phase !== "ready")) {
+      listEl.innerHTML = `
+        <div class="sidebar-progress-card">
+          <strong>正在建立本地索引 <span>${pct.toFixed(0)}%</span></strong>
+          <div class="index-progress-track"><div class="index-progress-fill" style="width:${Math.max(2, pct).toFixed(1)}%"></div></div>
+          <div>${escapeHtml(stage)}</div>
+          <div style="font-size:11px;color:var(--text-3);font-variant-numeric:tabular-nums">${escapeHtml(detail)}</div>
+        </div>`;
+    }
+  }
+
+  function hideIndexProgress() {
+    document.getElementById("indexProgressBox")?.classList.add("hidden");
+    document.getElementById("storageBar")?.classList.remove("hidden");
+    document.getElementById("categoryLegend")?.classList.remove("hidden");
+  }
+
+  async function waitForIndexReady() {
+    while (true) {
+      const prog = await apiGet("/api/index-progress");
+      if (prog.phase === "ready") {
+        hideIndexProgress();
+        return prog;
+      }
+      if (prog.phase === "error") {
+        hideIndexProgress();
+        throw new Error(prog.error || "索引构建失败");
+      }
+      renderIndexProgress(prog);
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  }
+
+  async function initData() {
+    const st = await apiGet("/api/status");
+    state.workPath = st.work || "";
+    document.getElementById("ntqqPathLabel").textContent = st.ntqq;
+    const workEl = document.getElementById("workPathLabel");
+    if (workEl && st.work) workEl.textContent = st.work;
+    updateQqStatus(Boolean(st.qq_running));
+
+    if (!st.index_progress || st.index_progress.phase !== "ready") {
+      if (st.index_progress) renderIndexProgress(st.index_progress);
+      await waitForIndexReady();
+    } else {
+      hideIndexProgress();
+    }
+
+    const ov = await apiGet("/api/overview");
+    renderOverview(ov);
+
+    if (!ov.chat_ready && state.tab === "groups") {
+      switchTab("months");
+    } else {
+      await loadSidebar();
+    }
+  }
+
+  /* ==================== Event Bindings ==================== */
+  document.querySelectorAll(".seg-btn").forEach((b) => {
+    b.addEventListener("click", () => switchTab(b.dataset.tab));
+  });
+
+  let searchTimer = null;
+  document.getElementById("chatSearchInput").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(loadSidebar, 180);
+  });
+  document.getElementById("chatSortSelect").addEventListener("change", loadSidebar);
+  document.querySelectorAll("#cleanupFolderChips input").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      updateSelectionDock();
+      if (state.tab === "groups" || state.tab === "friends") {
+        loadSidebar().then(() => {
+          const toReload = state.chats.filter((c) => state.expandedChats.has(`${c.kind}:${c.id}`));
+          if (toReload.length) Promise.all(toReload.map((c) => loadChatSubMonths(c))).then(renderChatList);
+        });
+      } else if (state.tab === "months") {
+        Promise.all(Array.from(state.expandedMonths).map((m) => loadMonthSubChats(m))).then(renderMonthsTree);
+      }
+    });
+  });
+
+  document.getElementById("selectVisibleBtn").addEventListener("click", () => {
+    const sbFolders = getSidebarFolders();
+    const effFolders = sbFolders.length ? sbFolders : ALL_FOLDERS.slice();
+    state.gallery.folders = new Set(effFolders);
+    syncGalleryFolderCheckboxes();
+    state.chats.slice(0, 5).forEach((c) => {
+      state.selectedChats.set(`${c.kind}:${c.id}`, c);
+      addChatToPlan(c, [], effFolders, "all");
+    });
+    if (state.chats[0]) {
+      if (state.activeView?.kind === state.chats[0].kind && state.activeView?.id === state.chats[0].id) {
+        loadGallery(false);
+      } else {
+        openChatView(state.chats[0]);
+      }
+    }
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderChatList();
+    renderInspectorActions();
+  });
+
+  document.getElementById("clearSelectionBtn").addEventListener("click", () => {
+    state.planItems.clear();
+    state.pickedFiles.clear();
+    state.excludedFiles.clear();
+    state.selectedChats.clear();
+    if (state.tab === "groups" || state.tab === "friends") renderChatList();
+    else if (state.tab === "months") renderMonthsTree();
+    syncVisibleCardSelections();
+    updateSelectionDock();
+    renderInspectorActions();
+    showToast("已清空清理计划");
+  });
+
+  document.getElementById("dockToggleCartBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    document.getElementById("planCartPopover").classList.toggle("hidden");
+  });
+  document.getElementById("planCartPopover").addEventListener("click", (e) => e.stopPropagation());
+  document.getElementById("cartPopCloseBtn").addEventListener("click", () => {
+    document.getElementById("planCartPopover").classList.add("hidden");
+  });
+
+  // Gallery variant pills
+  document.querySelectorAll("#variantPills .pill").forEach((p) => {
+    p.addEventListener("click", () => {
+      state.gallery.variant = p.dataset.variant;
+      document.querySelectorAll("#variantPills .pill").forEach((x) => x.classList.toggle("active", x === p));
+      renderInspectorActions();
+      loadGallery(false);
+    });
+  });
+
+  // Gallery multi-select folder chips (Requirement 3)
+  document.querySelectorAll("#galleryFolderChips input[type=checkbox]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (cb.checked) state.gallery.folders.add(cb.value);
+      else state.gallery.folders.delete(cb.value);
+      renderInspectorActions();
+      updateSelectionDock();
+      loadGallery(false);
+    });
+  });
+  document.getElementById("galleryFolderAllBtn").addEventListener("click", () => {
+    state.gallery.folders = new Set(ALL_FOLDERS);
+    syncGalleryFolderCheckboxes();
+    renderInspectorActions();
+    updateSelectionDock();
+    loadGallery(false);
+  });
+  document.getElementById("galleryFolderInvertBtn").addEventListener("click", () => {
+    const next = new Set();
+    ALL_FOLDERS.forEach((f) => { if (!state.gallery.folders.has(f)) next.add(f); });
+    state.gallery.folders = next;
+    syncGalleryFolderCheckboxes();
+    renderInspectorActions();
+    updateSelectionDock();
+    loadGallery(false);
+  });
+
+  // Month multi-select popover (Requirement 1)
+  document.getElementById("monthPickerBtn").addEventListener("click", (e) => {
+    e.stopPropagation();
+    document.getElementById("monthPickerPopover").classList.toggle("hidden");
+  });
+  document.getElementById("monthPickerPopover").addEventListener("click", (e) => e.stopPropagation());
+  document.addEventListener("click", () => {
+    document.getElementById("monthPickerPopover").classList.add("hidden");
+    document.getElementById("planCartPopover").classList.add("hidden");
+  });
+  document.getElementById("monthSelectAllBtn").addEventListener("click", () => {
+    state.gallery.selectedMonths = null;
+    renderMonthPicker();
+    renderInspectorActions();
+    loadGallery(false);
+  });
+  document.getElementById("monthInvertBtn").addEventListener("click", () => {
+    const allM = (state.gallery.monthStats || []).map((m) => m.month);
+    const cur = state.gallery.selectedMonths === null ? new Set(allM) : state.gallery.selectedMonths;
+    const inv = new Set(allM.filter((m) => !cur.has(m)));
+    state.gallery.selectedMonths = inv.size === allM.length ? null : inv;
+    renderMonthPicker();
+    renderInspectorActions();
+    loadGallery(false);
+  });
+  document.getElementById("monthClearBtn").addEventListener("click", () => {
+    state.gallery.selectedMonths = new Set();
+    renderMonthPicker();
+    renderInspectorActions();
+    loadGallery(false);
+  });
+
+  document.getElementById("gallerySortSelect").addEventListener("change", (e) => {
+    state.gallery.sort = e.target.value;
+    loadGallery(false);
+  });
+
+  /* ==================== Preview Settings Modal ==================== */
+  function syncSettingsForm() {
+    const s = state.settings;
+    document.getElementById("settingVideoMode").value = s.videoMode;
+    document.getElementById("settingVideoMaxMB").value = String(s.videoMaxAutoMB);
+    document.getElementById("settingLightboxVideo").value = s.lightboxVideoAutoplay;
+    document.getElementById("settingGifMode").value = s.gifMode;
+    document.getElementById("settingGifMaxMB").value = String(s.gifMaxAutoMB);
+    document.getElementById("settingAudioAutoplay").checked = Boolean(s.audioAutoplay);
+  }
+
+  function applySettingsChange() {
+    state.settings.videoMode = document.getElementById("settingVideoMode").value;
+    state.settings.videoMaxAutoMB = Number(document.getElementById("settingVideoMaxMB").value);
+    state.settings.lightboxVideoAutoplay = document.getElementById("settingLightboxVideo").value;
+    state.settings.gifMode = document.getElementById("settingGifMode").value;
+    state.settings.gifMaxAutoMB = Number(document.getElementById("settingGifMaxMB").value);
+    state.settings.audioAutoplay = Boolean(document.getElementById("settingAudioAutoplay").checked);
+    persistSettings();
+    rerenderLoadedGallery();
+    showToast("预览设置已保存并生效");
+  }
+
+  document.getElementById("settingsBtn").addEventListener("click", () => {
+    syncSettingsForm();
+    openModal("settingsModal");
+  });
+  ["settingVideoMode", "settingVideoMaxMB", "settingLightboxVideo", "settingGifMode", "settingGifMaxMB", "settingAudioAutoplay"].forEach((id) => {
+    document.getElementById(id).addEventListener("change", applySettingsChange);
+  });
+  document.getElementById("resetSettingsBtn").addEventListener("click", () => {
+    state.settings = { ...DEFAULT_SETTINGS };
+    persistSettings();
+    syncSettingsForm();
+    rerenderLoadedGallery();
+    showToast("已恢复默认预览设置");
+  });
+
+  document.getElementById("openAnalyzeBtn").addEventListener("click", () => openModal("analyzeModal"));
+  document.getElementById("startAnalyzeBtn").addEventListener("click", runAnalyze);
+  document.getElementById("generatePlanBtn").addEventListener("click", openPlanPreview);
+  document.getElementById("confirmDeleteBtn").addEventListener("click", applyDelete);
+
+  const copyKeyCmdBtn = document.getElementById("copyKeyCmdBtn");
+  if (copyKeyCmdBtn) {
+    copyKeyCmdBtn.addEventListener("click", () => {
+      const cmd = document.getElementById("keyScriptCmd")?.textContent || "";
+      if (cmd) navigator.clipboard?.writeText(cmd);
+      showToast("已复制获取密钥命令");
+    });
+  }
+
+  document.getElementById("refreshBtn").addEventListener("click", async () => {
+    const btn = document.getElementById("refreshBtn");
+    btn.disabled = true;
+    showToast("正在重新扫描磁盘与索引...");
+    try {
+      const res = await apiPost("/api/refresh", { async: true });
+      state.monthChatsCache.clear();
+      state.chatMonthsCache.clear();
+      if (res.index_progress) renderIndexProgress(res.index_progress);
+      await waitForIndexReady();
+      const ov = await apiGet("/api/overview");
+      renderOverview(ov);
+      await loadSidebar();
+      if (state.activeView) await loadGallery(false);
+      showToast("刷新完成");
+    } catch (err) {
+      hideIndexProgress();
+      showToast(`刷新失败：${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  document.getElementById("themeToggleBtn").addEventListener("click", () => {
+    const isDark = document.documentElement.getAttribute("data-theme") === "dark";
+    if (isDark) {
+      document.documentElement.removeAttribute("data-theme");
+      localStorage.setItem("qqnt-studio-theme", "light");
+    } else {
+      document.documentElement.setAttribute("data-theme", "dark");
+      localStorage.setItem("qqnt-studio-theme", "dark");
+    }
+    updateThemeIcons();
+  });
+
+  document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+    btn.addEventListener("click", () => closeModal(btn.dataset.closeModal));
+  });
+
+  document.querySelectorAll(".modal-backdrop").forEach((bd) => {
+    bd.addEventListener("click", (e) => {
+      if (e.target === bd) closeModal(bd.id);
+    });
+  });
+
+  document.getElementById("lbCloseBtn").addEventListener("click", closeLightbox);
+  document.getElementById("lbPrevBtn").addEventListener("click", () => openLightbox(state.lightboxIndex - 1));
+  document.getElementById("lbNextBtn").addEventListener("click", () => openLightbox(state.lightboxIndex + 1));
+  document.getElementById("lightbox").addEventListener("click", (e) => {
+    if (e.target.id === "lightbox") closeLightbox();
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (state.lightboxIndex >= 0) {
+      if (e.key === "Escape") closeLightbox();
+      else if (e.key === "ArrowLeft") openLightbox(state.lightboxIndex - 1);
+      else if (e.key === "ArrowRight") openLightbox(state.lightboxIndex + 1);
+      else if (e.code === "Space" && !["VIDEO", "AUDIO", "BUTTON", "INPUT", "SELECT"].includes(document.activeElement?.tagName)) {
+        e.preventDefault();
+        const item = state.gallery.items[state.lightboxIndex];
+        if (item) setItemSelected(item, !isItemSelected(item));
+      }
+    } else if (e.key === "Escape") {
+      document.getElementById("monthPickerPopover").classList.add("hidden");
+      closeModal("analyzeModal");
+      closeModal("planModal");
+      closeModal("settingsModal");
+    }
+  });
+
+  setInterval(async () => {
+    try {
+      const st = await apiGet("/api/status");
+      updateQqStatus(Boolean(st.qq_running));
+    } catch {}
+  }, 6000);
+
+  updateThemeIcons();
+  initData().catch((err) => {
+    showToast(`初始化失败：${err.message}`);
+  });
+})();

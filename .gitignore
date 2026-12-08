@@ -1,6 +1,16 @@
 __pycache__/
 *.pyc
+.venv/
+venv/
+sqlcipher/
 work/
+local.config.json
+snapshot.json
+snapshot-*/
+cleanup-plan.csv
+cleanup-plan.json
+groups.json
+friends.json
 *.db
 *.db-wal
 *.db-shm
