@@ -773,56 +773,110 @@
     </div>
   </div>
 
-  <!-- Modal 6: Quick Start Tutorial / Help Guide -->
+  <!-- Modal 6: Quick Start Tutorial / Help Guide (Basic + Advanced Tabs) -->
   <div class="modal-backdrop hidden" id="guideModal">
     <div class="modal-card modal-wide">
       <div class="modal-head">
-        <h3>QQNT Media Studio · 1 分钟上手教程</h3>
-        <button class="btn btn-icon" data-close-modal="guideModal" aria-label="关闭">&times;</button>
+        <div class="guide-head-left">
+          <h3 id="guideModalTitle">QQNT Media Studio · 使用教程</h3>
+          <div class="guide-tabs" id="guideTabs" role="tablist">
+            <button class="guide-tab-btn active" data-guide-tab="basic" type="button" role="tab" aria-selected="true">基础教程</button>
+            <button class="guide-tab-btn is-gold-tab" data-guide-tab="advanced" type="button" role="tab" aria-selected="false">✦ 高级教程 · 跨会话共用</button>
+          </div>
+        </div>
+        <button class="btn btn-icon" id="guideCloseBtn" data-close-modal="guideModal" aria-label="关闭">&times;</button>
       </div>
-      <div class="modal-body">
-        <div class="guide-grid">
-          <div class="guide-card">
-            <div class="guide-step-num">1</div>
-            <div class="guide-card-body">
-              <h4>免解密直接用，或解锁「按群 / 好友」</h4>
-              <p>不输入任何密钥就能立即使用<strong>「按月浏览」</strong>、<strong>「旧版未对齐」</strong>与<strong>「无损去重」</strong>；如需按每个群聊/好友精确统计并定向清理，只需先退出 QQ，点击右上角<strong>「解锁按群/好友分析」</strong>输入 16 位密钥即可只读解密（绝不改动原库）。</p>
+      <div class="modal-body" id="guideModalBody">
+        <!-- Tab 1: Basic Tutorial -->
+        <div class="guide-pane" id="guidePaneBasic">
+          <div class="guide-grid">
+            <div class="guide-card">
+              <div class="guide-step-num">1</div>
+              <div class="guide-card-body">
+                <h4>免解密直接用，或解锁「按群 / 好友」</h4>
+                <p>不输入任何密钥就能立即使用<strong>「按月浏览」</strong>、<strong>「旧版未对齐」</strong>与<strong>「无损去重」</strong>；如需按每个群聊/好友精确统计并定向清理，只需先退出 QQ，点击右上角<strong>「解锁按群/好友分析」</strong>输入 16 位密钥即可只读解密（绝不改动原库）。</p>
+              </div>
+            </div>
+            <div class="guide-card">
+              <div class="guide-step-num">2</div>
+              <div class="guide-card-body">
+                <h4>记住「蓝看 · 红删独享」基础规则</h4>
+                <p>左侧列表中，<strong>🔵 蓝框仅用于多选联合查看</strong>（不会删除任何东西）；<strong>🔴 红框标记加入安全清理计划（仅删该会话独享，自动保护跨会话共用）</strong>。点击条目前的 <code>▸</code> 可展开二级月份/会话；还可用<strong>「批量选择」</strong>自定义数量一键勾选。如需连同跨会话共用一起清理，可切换上方<strong>「✦ 高级教程」</strong>。</p>
+              </div>
+            </div>
+            <div class="guide-card">
+              <div class="guide-step-num">3</div>
+              <div class="guide-card-body">
+                <h4>单张微调保留 &amp; 合并重复预览</h4>
+                <p>加入整群/整月清理后，可在右侧每张卡片左上角<strong>取消勾选单张重要图片予以保留</strong>（支持 <code>Shift</code> 连选、灯箱按 <code>Space</code> 勾选）。如表情包重复较多，可打开工具栏<strong>「合并重复显示」</strong>开关，每组相同文件只显示 1 张。</p>
+              </div>
+            </div>
+            <div class="guide-card">
+              <div class="guide-step-num">4</div>
+              <div class="guide-card-body">
+                <h4>推荐先「无损去重」，再「Dry-Run 清理」</h4>
+                <p>先点右上角<strong>「无损去重」</strong>：经全文件 SHA-256 校验后通过 NTFS 硬链接合并相同表情/图片，<strong>不删任何聊天记录即可直接省下数 GB</strong>；再对不需要的群/月份点底部<strong>「生成清理预览 (Dry-Run)」</strong>核对抽样清单后确认删除。</p>
+              </div>
+            </div>
+            <div class="guide-card">
+              <div class="guide-step-num">5</div>
+              <div class="guide-card-body">
+                <h4>多账号切换、老 QQ 9.x 与空间差异核对</h4>
+                <p>左上角账号按钮可一键扫描并切换本机多个 QQ 账号；顶部<strong>「含老 QQ 9.x」</strong>开关可纳入历史 <code>Image/Video/Audio</code>（未命中项独立在「旧版未对齐」页，不混入新 QQ 孤儿）；若页面与资源管理器大小不一致，点<strong>「为何与文件夹大小不同？」</strong>即可查看精确对照表。</p>
+              </div>
             </div>
           </div>
-          <div class="guide-card">
-            <div class="guide-step-num">2</div>
-            <div class="guide-card-body">
-              <h4>记住「蓝看 · 红删」双色规则</h4>
-              <p>左侧列表中，<strong>🔵 蓝框仅用于多选联合查看</strong>（不会删除任何东西）；<strong>🔴 红框才是标记加入清理计划</strong>。点击条目前的 <code>▸</code> 可展开二级月份/会话；还可用<strong>「批量选择」</strong>按从前往后或从后往前自定义数量一键勾选。</p>
-            </div>
+        </div>
+
+        <!-- Tab 2: Advanced Tutorial (Cross-Chat Shared Media & Integrity Shield) -->
+        <div class="guide-pane hidden" id="guidePaneAdvanced">
+          <div class="gold-discovery-banner hidden" id="goldDiscoveryBanner">
+            <div class="gold-discovery-badge">✦ 被你发现高级用法了！</div>
+            <p>你刚刚触发了<strong>「24K 金色跨会话清理」</strong>模式。它能释放被多个群聊/好友共用的大体积表情与媒体，但<strong>请务必注意风险</strong>：删除后，<strong>所有曾引用过这些文件的其他群聊与好友对话中也会一并消失、无法再加载</strong>。下面花几秒了解金色规则与<strong>绿色盾牌「保完整」</strong>保护机制，即可安全驾驭这项高级能力。</p>
           </div>
-          <div class="guide-card">
-            <div class="guide-step-num">3</div>
-            <div class="guide-card-body">
-              <h4>单张微调保留 &amp; 合并重复预览</h4>
-              <p>加入整群/整月清理后，可在右侧每张卡片左上角<strong>取消勾选单张重要图片予以保留</strong>（支持 <code>Shift</code> 连选、灯箱按 <code>Space</code> 勾选）。如表情包重复较多，可打开工具栏<strong>「合并重复显示」</strong>开关，每组相同文件只显示 1 张。</p>
+
+          <div class="guide-grid">
+            <div class="guide-card is-gold-card">
+              <div class="guide-step-num is-gold">1</div>
+              <div class="guide-card-body">
+                <h4>为什么红框「删独享」有时只释放很少空间？</h4>
+                <p>QQ 会按文件 MD5 复用同一份图片、表情和视频。如果某个群里大量表情/图片也在其他群或好友对话里发过（卡片右上角带 <code>🔒 ×N</code> 标识），安全红框模式会<strong>默认跳过并保护它们</strong>，避免误删导致其他聊天记录裂图。</p>
+              </div>
             </div>
-          </div>
-          <div class="guide-card">
-            <div class="guide-step-num">4</div>
-            <div class="guide-card-body">
-              <h4>推荐先「无损去重」，再「Dry-Run 清理」</h4>
-              <p>先点右上角<strong>「无损去重」</strong>：经全文件 SHA-256 校验后通过 NTFS 硬链接合并相同表情/图片，<strong>不删任何聊天记录即可直接省下数 GB</strong>；再对不需要的群/月份点底部<strong>「生成清理预览 (Dry-Run)」</strong>核对抽样清单后确认删除。</p>
+            <div class="guide-card is-gold-card">
+              <div class="guide-step-num is-gold">✦</div>
+              <div class="guide-card-body">
+                <h4>24K 金色强制清理：连同跨会话共用一并删除</h4>
+                <p>在右侧勾选框上<strong>再点一次（空 → 🔴 红框删独享 → ✦ 金框含共用 → 取消）</strong>，或点击详情页右上角<strong>「✦ 含跨会话共用一起删」</strong>，即可升级为金色模式。<span class="guide-risk-inline">⚠️ 风险提示：确认删除后，其他所有关联会话里的对应图片/视频也会同步被删。</span> 侧边栏会用<strong>流光金条</strong>与<code>✦ 跨会话连带删</code>实时标出所有受波及的会话及容量，一目了然。</p>
+              </div>
             </div>
-          </div>
-          <div class="guide-card">
-            <div class="guide-step-num">5</div>
-            <div class="guide-card-body">
-              <h4>多账号切换、老 QQ 9.x 与空间差异核对</h4>
-              <p>左上角账号按钮可一键扫描并切换本机多个 QQ 账号；顶部<strong>「含老 QQ 9.x」</strong>开关可纳入历史 <code>Image/Video/Audio</code>（未命中项独立在「旧版未对齐」页，不混入新 QQ 孤儿）；若页面与资源管理器大小不一致，点<strong>「为何与文件夹大小不同？」</strong>即可查看精确对照表。</p>
+            <div class="guide-card is-shield-card">
+              <div class="guide-step-num is-shield">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.1 13.72L7.4 12.2l1.41-1.41 2.09 2.09 4.59-4.59 1.41 1.41-6 6.02z"/></svg>
+              </div>
+              <div class="guide-card-body">
+                <h4>绿色盾牌「保护此会话完整」：精准剔除跨会话交集</h4>
+                <p>想彻底清理群 A，但又想保住重要群 B（例如家人群/工作群）<strong>一张图都不丢</strong>？只需单击群 B 名称右侧的<strong>绿色盾牌图标</strong>（或在群 B 顶部点「保护此会话完整」）。盾牌点亮后会自动锁定群 B 完整性，实时剔除 <code>A ∩ B</code> 交集并在盾牌旁显示<strong>「保护 XX MB」</strong>，只清理 <code>A - B</code>，两全其美。</p>
+              </div>
+            </div>
+            <div class="guide-card">
+              <div class="guide-step-num">4</div>
+              <div class="guide-card-body">
+                <h4>Dry-Run 终审核对 &amp; 毫秒级减量索引</h4>
+                <p>点击底部<strong>「生成清理预览 (Dry-Run)」</strong>后，弹窗会单独汇总「✦ 含跨会话共用」与「保护完整会话跳过」体积，供你最后把关；确认删除后会通过内存<strong>减量索引</strong>秒级刷新页面，无需等待全盘重新扫描。</p>
+              </div>
             </div>
           </div>
         </div>
       </div>
       <div class="modal-foot">
-        <span class="foot-note">所有操作均仅在本机 127.0.0.1 运行，绝不修改聊天文字数据库，删除与去重均写入 CSV 审计日志。</span>
-        <div class="foot-btns">
-          <button class="btn btn-primary" data-close-modal="guideModal" type="button">开始使用</button>
+        <span class="foot-note" id="guideFootNote">所有操作均仅在本机 127.0.0.1 运行，绝不修改聊天文字数据库，删除与去重均写入 CSV 审计日志。</span>
+        <div class="foot-btns" id="guideNormalBtns">
+          <button class="btn btn-primary" id="guideCloseNormalBtn" data-close-modal="guideModal" type="button">开始使用</button>
+        </div>
+        <div class="foot-btns hidden" id="guideForcedBtns">
+          <button class="btn btn-ghost" id="guideDeclineGoldBtn" type="button">暂不启用</button>
+          <button class="btn btn-gold" id="guideConfirmGoldBtn" type="button" disabled>请先阅读风险提示 (3s)</button>
         </div>
       </div>
     </div>

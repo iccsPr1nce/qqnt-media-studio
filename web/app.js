@@ -98,6 +98,8 @@
 
   const PLAY_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><polygon points="8 5 19 12 8 19 8 5"/></svg>`;
   const PAUSE_SVG = `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>`;
+  const SHIELD_OUTLINE_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>`;
+  const SHIELD_SOLID_SVG = `<svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2L4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3zm-1.1 13.72L7.4 12.2l1.41-1.41 2.09 2.09 4.59-4.59 1.41 1.41-6 6.02z"/></svg>`;
 
   function resetGridAudioCardUI(card) {
     if (!card) return;
@@ -1645,17 +1647,28 @@
 
       let impactTagHtml = "";
       if (isShielded) {
-        const savedTxt = shImp && shImp.bytes > 0 ? ` · 免删 ${fmtBytes(shImp.bytes)}` : "";
-        impactTagHtml = `<div class="chat-impact-line"><button class="chat-shield-chip is-active" data-shield-key="${escapeHtml(key)}" type="button" title="点击解除完整性保护">🛡 已保完整${savedTxt} ×</button></div>`;
+        impactTagHtml = "";
       } else if (isGold && (uniqDel + sharedDel) > 0) {
         impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="金色强制清理：包含独享与跨会话共用">✦ 含共用将删 ${fmtBytes(uniqDel + sharedDel)}</span></div>`;
       } else if (isDelAny && uniqDel > 0 && sharedDel > 0) {
-        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red">删独享 ${fmtBytes(uniqDel)}</span><span class="chat-impact-tag is-gold" title="同时受跨会话共用清理连带影响">✦ 连带 ${fmtBytes(sharedDel)}</span><button class="chat-shield-chip" data-shield-key="${escapeHtml(key)}" type="button" title="保留本会话完整性：自动取消其他会话与本会话交集的共用清理">🛡 保完整</button></div>`;
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red">删独享 ${fmtBytes(uniqDel)}</span><span class="chat-impact-tag is-gold" title="同时受跨会话共用清理连带影响">✦ 连带 ${fmtBytes(sharedDel)}</span></div>`;
       } else if (hasSpillover) {
-        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="其他会话勾选了跨会话共用或单选了共用文件，本会话中对应共用内容也将一并被删">✦ 跨会话连带删 ${fmtBytes(sharedDel)}</span><button class="chat-shield-chip" data-shield-key="${escapeHtml(key)}" type="button" title="快速保护此会话完整：自动取消与本会话交集的共用文件清理">🛡 保完整</button></div>`;
+        impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-gold" title="其他会话勾选了跨会话共用或单选了共用文件，本会话中对应共用内容也将一并被删">✦ 跨会话连带删 ${fmtBytes(sharedDel)}</span></div>`;
       } else if (isDelAny && uniqDel > 0) {
         impactTagHtml = `<div class="chat-impact-line"><span class="chat-impact-tag is-red" title="安全红框：仅删独享部分，跨会话共用自动受保护">删独享 ${fmtBytes(uniqDel)}</span></div>`;
       }
+
+      const shieldSavedBytes = isShielded && shImp && shImp.bytes > 0 ? shImp.bytes : 0;
+      const shieldBtnCls = [
+        "chat-shield-btn",
+        isShielded ? "is-active" : "",
+        isShielded && shieldSavedBytes <= 0 ? "is-icon-only" : "",
+        !isShielded && !isGold && (hasSpillover || (isDelAny && sharedDel > 0)) ? "is-spillover" : "",
+      ].filter(Boolean).join(" ");
+      const shieldTitle = isShielded
+        ? `已开启「保护此会话完整」：本会话所有独享与跨会话共用内容均不会被删除${shieldSavedBytes > 0 ? `（当前已避开交集 ${fmtBytes(shieldSavedBytes)}）` : ""} · 单击解除保护`
+        : "保护此会话完整：单击锁定后，即使其他会话勾选了金色「含跨会话共用」或整月清理，与本会话共用的文件也会自动跳过不删";
+      const shieldBtnHtml = `<button class="${shieldBtnCls}" data-shield-key="${escapeHtml(key)}" type="button" title="${escapeHtml(shieldTitle)}" aria-pressed="${isShielded ? "true" : "false"}">${isShielded ? SHIELD_SOLID_SVG : SHIELD_OUTLINE_SVG}${shieldSavedBytes > 0 ? `<span>保护 ${fmtBytes(shieldSavedBytes)}</span>` : ""}</button>`;
 
       const hasShared = (c.shared_md5s || 0) > 0 || sharedTotal > 0;
       const initial = (Array.from((c.name || "?").trim())[0] || "?").toUpperCase();
@@ -1721,7 +1734,10 @@
             <input type="checkbox" class="chat-check chat-view-check" data-key="${escapeHtml(key)}" title="蓝框：筛选查看该会话" ${viewWhole ? "checked" : ""} />
             <div class="avatar" style="width:28px;height:28px;font-size:11.5px;background:${hashColor(c.id)}">${escapeHtml(initial)}</div>
             <div class="chat-main">
-              <div class="chat-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</div>
+              <div class="chat-name-row">
+                <div class="chat-name" title="${escapeHtml(c.name)}">${escapeHtml(c.name)}</div>
+                ${shieldBtnHtml}
+              </div>
               <div class="chat-meta">${escapeHtml(c.qq_number || c.id)} · 独享 ${fmtBytes(c.unique_bytes)}</div>
               <div class="chat-bar-wrap" title="${escapeHtml(barTitle)}">${barSegs}</div>
               ${impactTagHtml}
@@ -1837,14 +1853,14 @@
       const chat = state.chats.find((c) => `${c.kind}:${c.id}` === key);
       if (!chat) return;
       row.addEventListener("click", (e) => {
-        if (e.target.closest(".month-expand-btn") || e.target.closest(".month-del-slot") || e.target.closest(".chat-shield-chip") || e.target.classList.contains("chat-check")) return;
+        if (e.target.closest(".month-expand-btn") || e.target.closest(".month-del-slot") || e.target.closest(".chat-shield-btn") || e.target.classList.contains("chat-check")) return;
         openChatView(chat);
         renderChatList();
       });
 
-      const shieldChip = row.querySelector(".chat-shield-chip");
-      if (shieldChip) {
-        shieldChip.addEventListener("click", (e) => {
+      const shieldBtn = row.querySelector(".chat-shield-btn");
+      if (shieldBtn) {
+        shieldBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           toggleChatProtected(chat, !state.protectedChats.has(key));
         });
@@ -1886,8 +1902,13 @@
           }
         } else if (!wasGold && hasShared) {
           // Tier 1 (Red) -> Tier 2 (24K Gold: include cross-chat shared!)
-          setChatIncludeShared(chat, true, effFolders);
-          showToast(`✦ 已升级为金色清理：${chat.name} 含跨会话共用一并加入清单`);
+          delCb.checked = true;
+          guardFirstGoldAction(() => {
+            setChatIncludeShared(chat, true, effFolders);
+            showToast(`✦ 已升级为金色清理：${chat.name} 含跨会话共用一并加入清单`);
+          }, () => {
+            renderChatList();
+          });
           return;
         } else {
           // Tier 2 (Gold) or Red (no shared) -> Tier 0 (Off)
@@ -2745,8 +2766,10 @@
           renderInspectorActions();
           showToast("已降级为安全红框（仅删独享，跨会话共用恢复保护）");
         } else {
-          applyViewEntries(true);
-          showToast("✦ 已开启金色强制清理：跨会话共用文件也将一并删除（左侧所有关联会话将同步标金）");
+          guardFirstGoldAction(() => {
+            applyViewEntries(true);
+            showToast("✦ 已开启金色强制清理：跨会话共用文件也将一并删除（左侧所有关联会话将同步标金）");
+          });
         }
       };
     }
@@ -3554,6 +3577,9 @@
       closeWorkSetup();
       return;
     }
+    if (id === "guideModal" && guideForcedLocked) {
+      return;
+    }
     document.getElementById(id).classList.add("hidden");
   }
 
@@ -3752,6 +3778,7 @@
 
       state.planItems.clear();
       state.planImpact = null;
+      state.protectedChats.clear();
       state.pickedFiles.clear();
       state.excludedFiles.clear();
       state.selectedChats.clear();
@@ -3999,18 +4026,34 @@
       renderMonthsTree();
     } else {
       const wantGold = Boolean(document.getElementById("batchIncludeSharedCb")?.checked);
-      slice.forEach((c) => {
-        setChatDeleteScope(c, null, effFolders, wantGold);
-      });
-      pruneRedundantManualPicks();
-      if (slice[0]) {
-        if (state.activeView?.kind === slice[0].kind && state.activeView?.id === slice[0].id) {
-          loadGallery(false);
-        } else {
-          openChatView(slice[0]);
+      const runBatchChats = () => {
+        slice.forEach((c) => {
+          setChatDeleteScope(c, null, effFolders, wantGold);
+        });
+        pruneRedundantManualPicks();
+        if (slice[0]) {
+          if (state.activeView?.kind === slice[0].kind && state.activeView?.id === slice[0].id) {
+            loadGallery(false);
+          } else {
+            openChatView(slice[0]);
+          }
         }
+        renderChatList();
+        syncVisibleCardSelections();
+        updateSelectionDock();
+        renderInspectorActions();
+        document.getElementById("batchSelectPopover").classList.add("hidden");
+        showToast(wantGold
+          ? `✦ 已将${batchDir === "bottom" ? "末尾" : "前"} ${slice.length} 项以金色模式（含跨会话共用）加入清理`
+          : `已将${batchDir === "bottom" ? "末尾" : "前"} ${slice.length} 项加入清理计划`);
+      };
+      if (wantGold) {
+        document.getElementById("batchSelectPopover").classList.add("hidden");
+        guardFirstGoldAction(runBatchChats);
+      } else {
+        runBatchChats();
       }
-      renderChatList();
+      return;
     }
     syncVisibleCardSelections();
     updateSelectionDock();
@@ -4462,6 +4505,7 @@
       const res = await apiPost("/api/switch-account", { ntqq: ntqqPath, async: true });
       state.planItems.clear();
       state.planImpact = null;
+      state.protectedChats.clear();
       state.pickedFiles.clear();
       state.excludedFiles.clear();
       state.selectedChats.clear();
@@ -4595,19 +4639,140 @@
     showToast(state.settings.collapseDuplicates ? "已开启合并重复显示（相同/硬链接副本仅显示 1 张）" : "已展开显示全部重复副本");
   });
 
-  // First-Visit Non-Intrusive Tutorial Tip & Guide Modal
+  // First-Visit Non-Intrusive Tutorial Tip & Dual-Tab Guide Modal (+ Forced First-Gold Discovery)
   const TOUR_KEY = "qqnt-studio-tour-seen";
+  const GOLD_GUIDE_SEEN_KEY = "qqnt-studio-gold-guide-seen";
+  let guideForcedLocked = false;
+  let guideForcedTimer = null;
+  let pendingGoldConfirm = null;
+  let pendingGoldCancel = null;
+
+  function hasSeenGoldGuide() {
+    try { return localStorage.getItem(GOLD_GUIDE_SEEN_KEY) === "1"; } catch { return false; }
+  }
+
+  function markGoldGuideSeen() {
+    try { localStorage.setItem(GOLD_GUIDE_SEEN_KEY, "1"); } catch {}
+  }
+
+  function switchGuideTab(tab) {
+    const target = tab === "advanced" ? "advanced" : "basic";
+    document.querySelectorAll("#guideTabs .guide-tab-btn").forEach((btn) => {
+      const active = btn.dataset.guideTab === target;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    document.getElementById("guidePaneBasic")?.classList.toggle("hidden", target !== "basic");
+    document.getElementById("guidePaneAdvanced")?.classList.toggle("hidden", target !== "advanced");
+    const body = document.getElementById("guideModalBody");
+    if (body) body.scrollTop = 0;
+  }
+
+  function releaseGuideForcedLock() {
+    clearInterval(guideForcedTimer);
+    guideForcedTimer = null;
+    guideForcedLocked = false;
+    pendingGoldConfirm = null;
+    pendingGoldCancel = null;
+    document.getElementById("guideModal")?.classList.remove("is-forced-gold");
+    document.getElementById("guideCloseBtn")?.classList.remove("hidden");
+    document.getElementById("goldDiscoveryBanner")?.classList.add("hidden");
+    document.getElementById("guideNormalBtns")?.classList.remove("hidden");
+    document.getElementById("guideForcedBtns")?.classList.add("hidden");
+  }
+
+  function openGuideModal({ tab = "basic", forcedGold = false, onConfirmGold = null, onCancelGold = null } = {}) {
+    clearInterval(guideForcedTimer);
+    guideForcedTimer = null;
+    const modal = document.getElementById("guideModal");
+    const closeBtn = document.getElementById("guideCloseBtn");
+    const banner = document.getElementById("goldDiscoveryBanner");
+    const normalBtns = document.getElementById("guideNormalBtns");
+    const forcedBtns = document.getElementById("guideForcedBtns");
+    const confirmBtn = document.getElementById("guideConfirmGoldBtn");
+    const declineBtn = document.getElementById("guideDeclineGoldBtn");
+
+    if (forcedGold) {
+      guideForcedLocked = true;
+      pendingGoldConfirm = onConfirmGold;
+      pendingGoldCancel = onCancelGold;
+      modal?.classList.add("is-forced-gold");
+      closeBtn?.classList.add("hidden");
+      banner?.classList.remove("hidden");
+      normalBtns?.classList.add("hidden");
+      forcedBtns?.classList.remove("hidden");
+      switchGuideTab("advanced");
+
+      let remain = 3;
+      if (confirmBtn) {
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = `请先阅读风险提示 (${remain}s)`;
+      }
+      if (declineBtn) declineBtn.disabled = true;
+      guideForcedTimer = setInterval(() => {
+        remain -= 1;
+        if (remain <= 0) {
+          clearInterval(guideForcedTimer);
+          guideForcedTimer = null;
+          if (confirmBtn) {
+            confirmBtn.disabled = false;
+            confirmBtn.textContent = "✦ 我已了解风险，启用金色模式";
+          }
+          if (declineBtn) declineBtn.disabled = false;
+        } else if (confirmBtn) {
+          confirmBtn.textContent = `请先阅读风险提示 (${remain}s)`;
+        }
+      }, 1000);
+    } else {
+      releaseGuideForcedLock();
+      switchGuideTab(tab);
+    }
+    openModal("guideModal");
+  }
+
+  function guardFirstGoldAction(onProceed, onCancel = null) {
+    if (hasSeenGoldGuide()) {
+      onProceed();
+      return;
+    }
+    openGuideModal({
+      tab: "advanced",
+      forcedGold: true,
+      onConfirmGold: onProceed,
+      onCancelGold: onCancel,
+    });
+  }
+
+  document.querySelectorAll("#guideTabs .guide-tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchGuideTab(btn.dataset.guideTab));
+  });
+
+  document.getElementById("guideConfirmGoldBtn")?.addEventListener("click", () => {
+    const fn = pendingGoldConfirm;
+    markGoldGuideSeen();
+    releaseGuideForcedLock();
+    document.getElementById("guideModal")?.classList.add("hidden");
+    if (typeof fn === "function") fn();
+  });
+
+  document.getElementById("guideDeclineGoldBtn")?.addEventListener("click", () => {
+    const fn = pendingGoldCancel;
+    releaseGuideForcedLock();
+    document.getElementById("guideModal")?.classList.add("hidden");
+    if (typeof fn === "function") fn();
+  });
+
   function dismissFirstVisitTip() {
     document.getElementById("firstVisitTip")?.classList.add("hidden");
     try { localStorage.setItem(TOUR_KEY, "1"); } catch {}
   }
   document.getElementById("openGuideBtn")?.addEventListener("click", () => {
     dismissFirstVisitTip();
-    openModal("guideModal");
+    openGuideModal({ tab: "basic", forcedGold: false });
   });
   document.getElementById("fvtOpenGuideBtn")?.addEventListener("click", () => {
     dismissFirstVisitTip();
-    openModal("guideModal");
+    openGuideModal({ tab: "basic", forcedGold: false });
   });
   document.getElementById("fvtDismissBtn")?.addEventListener("click", dismissFirstVisitTip);
   const workEl = (id) => document.getElementById(id);

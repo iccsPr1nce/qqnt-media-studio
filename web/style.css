@@ -668,6 +668,91 @@ html, body {
   text-decoration: underline;
 }
 
+.guide-head-left {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.guide-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border);
+}
+
+.guide-tab-btn {
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-2);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 550;
+  padding: 4px 11px;
+  border-radius: 6px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.guide-tab-btn:hover {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.guide-tab-btn.active {
+  background: var(--surface);
+  color: var(--text);
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+}
+
+.guide-tab-btn.is-gold-tab {
+  color: var(--gold);
+}
+
+.guide-tab-btn.is-gold-tab.active {
+  background: var(--gold-soft);
+  color: var(--gold);
+  border-color: var(--gold-border);
+  box-shadow: 0 0 10px rgba(255, 216, 77, 0.22);
+  font-weight: 650;
+}
+
+.gold-discovery-banner {
+  padding: 13px 15px;
+  border-radius: var(--radius-md);
+  background: linear-gradient(135deg, rgba(245, 158, 11, 0.14) 0%, var(--gold-soft) 55%, rgba(255, 246, 194, 0.08) 100%);
+  border: 1px solid var(--gold-border);
+  box-shadow: 0 0 18px rgba(255, 216, 77, 0.14);
+  margin-bottom: 12px;
+}
+
+.gold-discovery-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--gold-btn-bg);
+  color: #1c1404;
+  font-size: 11.5px;
+  font-weight: 750;
+  box-shadow: var(--gold-glow);
+  margin-bottom: 7px;
+}
+
+.gold-discovery-banner p {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.62;
+  color: var(--text);
+}
+
 .guide-grid {
   display: flex;
   flex-direction: column;
@@ -684,6 +769,16 @@ html, body {
   border: 1px solid var(--border);
 }
 
+.guide-card.is-gold-card {
+  border-color: rgba(255, 216, 77, 0.34);
+  background: linear-gradient(90deg, rgba(245, 158, 11, 0.05) 0%, var(--surface-subtle) 100%);
+}
+
+.guide-card.is-shield-card {
+  border-color: rgba(52, 211, 153, 0.36);
+  background: linear-gradient(90deg, rgba(16, 185, 129, 0.06) 0%, var(--surface-subtle) 100%);
+}
+
 .guide-step-num {
   width: 26px;
   height: 26px;
@@ -695,6 +790,28 @@ html, body {
   display: grid;
   place-items: center;
   margin-top: 1px;
+}
+
+.guide-step-num.is-gold {
+  background: var(--gold-btn-bg);
+  color: #1c1404;
+  box-shadow: 0 0 8px rgba(255, 216, 77, 0.45);
+}
+
+.guide-step-num.is-shield {
+  background: linear-gradient(135deg, #059669, #34d399);
+  color: #032215;
+  box-shadow: 0 0 8px rgba(52, 211, 153, 0.4);
+}
+
+.guide-risk-inline {
+  color: var(--gold);
+  font-weight: 600;
+}
+
+#guideModal.is-forced-gold .modal-card {
+  border-color: var(--gold-border);
+  box-shadow: 0 0 0 1px rgba(255, 216, 77, 0.25), 0 24px 64px rgba(0, 0, 0, 0.65);
 }
 
 .guide-card-body h4 {
@@ -1374,12 +1491,82 @@ select {
 
 .chat-main { min-width: 0; }
 
+.chat-name-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
 .chat-name {
   font-weight: 550;
   font-size: 13px;
+  min-width: 0;
+  flex: 0 1 auto;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.chat-shield-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 18px;
+  padding: 0 3px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-3);
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  cursor: pointer;
+  opacity: 0.42;
+  transition: opacity 0.14s ease, color 0.14s ease, background 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease, transform 0.12s ease;
+}
+
+.chat-row:hover .chat-shield-btn {
+  opacity: 0.85;
+  color: var(--success);
+}
+
+.chat-shield-btn.is-spillover {
+  opacity: 0.96;
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: rgba(52, 211, 153, 0.5);
+}
+
+.chat-shield-btn:hover {
+  opacity: 1 !important;
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: var(--success);
+  transform: scale(1.06);
+}
+
+.chat-shield-btn.is-active {
+  opacity: 1 !important;
+  padding: 0 5px;
+  background: linear-gradient(135deg, #059669 0%, #10b981 55%, #34d399 100%);
+  color: #032215;
+  border-color: #6ee7b7;
+  box-shadow: 0 0 9px rgba(52, 211, 153, 0.5);
+}
+
+.chat-shield-btn.is-active.is-icon-only {
+  padding: 0 3px;
+}
+
+.chat-shield-btn.is-active:hover {
+  filter: brightness(1.08);
+  box-shadow: 0 0 12px rgba(52, 211, 153, 0.7);
+  transform: scale(1.04);
 }
 
 .chat-meta {
@@ -1451,39 +1638,6 @@ select {
 }
 .chat-impact-tag.is-red {
   background: var(--danger-soft);
-  color: var(--danger);
-}
-.chat-shield-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  padding: 0 6px;
-  border-radius: 4px;
-  border: 1px solid rgba(52, 211, 153, 0.46);
-  background: var(--success-soft);
-  color: var(--success);
-  font-family: inherit;
-  font-size: 10px;
-  line-height: 1.5;
-  font-weight: 650;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease, color 0.14s ease;
-}
-.chat-shield-chip:hover {
-  background: var(--success);
-  border-color: var(--success);
-  color: #052e1c;
-  transform: translateY(-0.5px);
-}
-.chat-shield-chip.is-active {
-  background: var(--success-soft);
-  border-color: var(--success);
-  color: var(--success);
-}
-.chat-shield-chip.is-active:hover {
-  background: rgba(220, 38, 38, 0.16);
-  border-color: var(--danger);
   color: var(--danger);
 }
 
@@ -3189,8 +3343,9 @@ select {
   background: var(--surface-subtle);
 }
 
-.foot-note { font-size: 11.5px; color: var(--text-3); }
-.foot-btns { display: flex; gap: 8px; }
+.foot-note { font-size: 11.5px; color: var(--text-3); min-width: 0; }
+.foot-btns { display: flex; gap: 8px; flex-shrink: 0; }
+.foot-btns .btn { white-space: nowrap; }
 
 /* Plan Modal Table */
 .plan-stats {
