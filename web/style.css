@@ -1531,22 +1531,14 @@ select {
 }
 
 .chat-row:hover .chat-shield-btn {
-  opacity: 0.85;
-  color: var(--success);
-}
-
-.chat-shield-btn.is-spillover {
-  opacity: 0.96;
-  color: var(--success);
-  background: var(--success-soft);
-  border-color: rgba(52, 211, 153, 0.5);
+  opacity: 0.75;
 }
 
 .chat-shield-btn:hover {
   opacity: 1 !important;
   color: var(--success);
   background: var(--success-soft);
-  border-color: var(--success);
+  border-color: rgba(52, 211, 153, 0.55);
   transform: scale(1.06);
 }
 

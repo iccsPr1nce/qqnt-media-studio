@@ -75,6 +75,7 @@
   let planImpactTimer = null;
   let planImpactSeq = 0;
   let planModalDone = false;
+  let lastSidebarAnchorKey = "";
   const activeInlineVideos = new Set();  // poster DOM nodes currently mounted with inline <video>
   const bootingInlineVideos = new Set(); // videos currently loading their first frame
   const pendingInlineVideos = new Set(); // visible poster nodes queued for staggered boot
@@ -1124,6 +1125,16 @@
       });
     });
     listEl.scrollTop = prevScrollTop;
+    if (anchorKey) {
+      const newAnchorEl = listEl.querySelector(`.chat-row[data-key="${CSS.escape(anchorKey)}"]`);
+      if (newAnchorEl) {
+        const newOffsetTop = newAnchorEl.getBoundingClientRect().top - listEl.getBoundingClientRect().top;
+        const delta = newOffsetTop - anchorOffsetTop;
+        if (Math.abs(delta) > 0.5) {
+          listEl.scrollTop = Math.max(0, prevScrollTop + delta);
+        }
+      }
+    }
   }
 
   function isLegacyBucketMarkedDelete(bucket) {
@@ -1595,6 +1606,39 @@
       listEl.innerHTML = `<div class="empty-hint">没有匹配的会话记录。</div>`;
       return;
     }
+    let anchorKey = "";
+    let anchorOffsetTop = 0;
+    const listRect = listEl.getBoundingClientRect();
+    const isInViewport = (el) => {
+      if (!el) return false;
+      const r = el.getBoundingClientRect();
+      return r.bottom > listRect.top + 4 && r.top < listRect.bottom - 4;
+    };
+    const preferredKeys = [];
+    if (lastSidebarAnchorKey) preferredKeys.push(lastSidebarAnchorKey);
+    if (state.activeView && (state.activeView.kind === "group" || state.activeView.kind === "friend")) {
+      preferredKeys.push(`${state.activeView.kind}:${state.activeView.id}`);
+    }
+    let anchorEl = null;
+    for (const k of preferredKeys) {
+      const cand = listEl.querySelector(`.chat-row[data-key="${CSS.escape(k)}"]`);
+      if (isInViewport(cand)) {
+        anchorEl = cand;
+        break;
+      }
+    }
+    if (!anchorEl) {
+      for (const r of listEl.querySelectorAll(".chat-row[data-key]")) {
+        if (isInViewport(r)) {
+          anchorEl = r;
+          break;
+        }
+      }
+    }
+    if (anchorEl) {
+      anchorKey = anchorEl.dataset.key || "";
+      anchorOffsetTop = anchorEl.getBoundingClientRect().top - listRect.top;
+    }
     const maxBytes = Math.max(1, ...state.chats.map((c) => c.bytes));
     const folders = getSidebarFolders();
     const effFolders = folders.length ? folders : ALL_FOLDERS.slice();
@@ -1663,7 +1707,6 @@
         "chat-shield-btn",
         isShielded ? "is-active" : "",
         isShielded && shieldSavedBytes <= 0 ? "is-icon-only" : "",
-        !isShielded && !isGold && (hasSpillover || (isDelAny && sharedDel > 0)) ? "is-spillover" : "",
       ].filter(Boolean).join(" ");
       const shieldTitle = isShielded
         ? `已开启「保护此会话完整」：本会话所有独享与跨会话共用内容均不会被删除${shieldSavedBytes > 0 ? `（当前已避开交集 ${fmtBytes(shieldSavedBytes)}）` : ""} · 单击解除保护`
@@ -1854,6 +1897,7 @@
       if (!chat) return;
       row.addEventListener("click", (e) => {
         if (e.target.closest(".month-expand-btn") || e.target.closest(".month-del-slot") || e.target.closest(".chat-shield-btn") || e.target.classList.contains("chat-check")) return;
+        lastSidebarAnchorKey = key;
         openChatView(chat);
         renderChatList();
       });
@@ -1862,12 +1906,14 @@
       if (shieldBtn) {
         shieldBtn.addEventListener("click", (e) => {
           e.stopPropagation();
+          lastSidebarAnchorKey = key;
           toggleChatProtected(chat, !state.protectedChats.has(key));
         });
       }
 
       const viewCb = row.querySelector(".chat-view-check");
       viewCb.addEventListener("change", () => {
+        lastSidebarAnchorKey = key;
         for (const k of Array.from(state.viewedChatMonths.keys())) {
           if (k.startsWith(`${key}|`)) state.viewedChatMonths.delete(k);
         }
@@ -1881,6 +1927,7 @@
       const delCb = row.querySelector(".chat-del-check");
       delSlot.addEventListener("click", (e) => e.stopPropagation());
       delCb.addEventListener("change", () => {
+        lastSidebarAnchorKey = key;
         if (state.protectedChats.has(key)) {
           state.protectedChats.delete(key);
         }
@@ -2001,6 +2048,16 @@
     });
 
     listEl.scrollTop = prevScrollTop;
+    if (anchorKey) {
+      const newAnchorEl = listEl.querySelector(`.chat-row[data-key="${CSS.escape(anchorKey)}"]`);
+      if (newAnchorEl) {
+        const newOffsetTop = newAnchorEl.getBoundingClientRect().top - listEl.getBoundingClientRect().top;
+        const delta = newOffsetTop - anchorOffsetTop;
+        if (Math.abs(delta) > 0.5) {
+          listEl.scrollTop = Math.max(0, prevScrollTop + delta);
+        }
+      }
+    }
   }
 
   function variantLabel(v) {
