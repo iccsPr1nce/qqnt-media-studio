@@ -4838,6 +4838,7 @@
   let workInfo = null;
   let workBusy = false;
   let workInfoRequest = 0;
+  let workRefreshSeq = 0;
   let returnToWorkSettings = false;
   let workSetupInitialized = false;
 
@@ -4922,7 +4923,7 @@
   }
 
   function closeWorkSetup() {
-    if (workBusy || workSetup.classList.contains("hidden")) return;
+    if (workSetup.classList.contains("hidden")) return;
     workSetup.classList.add("hidden");
     if (returnToWorkSettings) {
       openModal("settingsModal");
@@ -4935,8 +4936,21 @@
     showFirstVisitTip();
   }
 
-  async function refreshAfterWorkChange() {
+  async function refreshAfterWorkChange(seq = ++workRefreshSeq) {
+    const st = await apiGet("/api/status");
+    if (seq !== workRefreshSeq) return;
+    if (st.work) {
+      state.workPath = st.work;
+      const workElLbl = workEl("workPathLabel");
+      if (workElLbl) workElLbl.textContent = st.work;
+    }
+    if (st.index_progress && st.index_progress.phase !== "ready") {
+      renderIndexProgress(st.index_progress);
+      await waitForIndexReady();
+      if (seq !== workRefreshSeq) return;
+    }
     const ov = await apiGet("/api/overview");
+    if (seq !== workRefreshSeq) return;
     state.monthChatsCache.clear();
     state.chatMonthsCache.clear();
     renderOverview(ov);
@@ -4948,6 +4962,8 @@
       state.viewedChats.clear();
       state.viewedChatMonths.clear();
       state.selectedMonthChats.clear();
+      state.protectedChats.clear();
+      updateSelectionDock();
       if (!["disk", "multi_months", "legacy_unmatched"].includes(state.activeView?.kind)) {
         state.activeView = null;
       }
@@ -4957,7 +4973,17 @@
       }
     }
     await loadSidebar();
+    if (seq !== workRefreshSeq) return;
     if (state.activeView) await loadGallery(false);
+  }
+
+  function triggerWorkOverviewRefresh() {
+    const seq = ++workRefreshSeq;
+    refreshAfterWorkChange(seq).catch((err) => {
+      if (seq === workRefreshSeq) {
+        showToast(`工作目录已更新，但界面刷新失败：${err.message}`);
+      }
+    });
   }
 
   async function runWorkAction(action, onSuccess) {
@@ -4971,6 +4997,9 @@
         renderWorkInfo(result.work_info);
         state.workPath = result.work_info.work;
         workEl("workPathLabel").textContent = state.workPath;
+      } else if (result.work) {
+        state.workPath = result.work;
+        workEl("workPathLabel").textContent = state.workPath;
       }
       await onSuccess(result);
     } catch (err) {
@@ -4978,15 +5007,6 @@
     } finally {
       workBusy = false;
       renderWorkInfo(workInfo);
-    }
-  }
-
-  async function reloadWorkOverview() {
-    try {
-      await refreshAfterWorkChange();
-      return "";
-    } catch (err) {
-      return ` · 界面刷新失败：${err.message}`;
     }
   }
 
@@ -4998,13 +5018,13 @@
     }
     const migrate = canMigrate(path) && workEl("workMigrate").checked;
     runWorkAction(() => apiPost("/api/work-dir", { path, migrate }), async (res) => {
-      const refreshError = res.changed ? await reloadWorkOverview() : "";
       const migrated = res.migrated_bytes ? ` · 已迁移 ${fmtBytes(res.migrated_bytes)}` : "";
       const residual = res.failed_items?.length ? ` · 原目录有 ${res.failed_items.length} 项未能移除` : "";
       workBusy = false;
       closeWorkSetup();
       if (workEl("settingsModal").classList.contains("hidden")) refreshWorkInfo();
-      showToast(`工作目录已保存${migrated}${residual}${refreshError}`);
+      showToast(`工作目录已保存${migrated}${residual}`);
+      if (res.changed) triggerWorkOverviewRefresh();
     });
   }
 
@@ -5012,10 +5032,10 @@
     if (mode === "snapshots" && !window.confirm("清理明文快照及计划缓存？审计日志会保留。")) return;
     if (mode === "all" && !window.confirm("清理全部快照、计划缓存和审计日志？此操作无法撤销。")) return;
     runWorkAction(() => apiPost("/api/work-clean", { mode }), async (res) => {
-      const refreshError = mode !== "stale_only" ? await reloadWorkOverview() : "";
-      await refreshWorkInfo();
       const residual = res.failed_items?.length ? ` · ${res.failed_items.length} 项未能清理` : "";
-      showToast(`已释放 ${fmtBytes(res.freed_bytes)}${residual}${refreshError}`);
+      showToast(`已释放 ${fmtBytes(res.freed_bytes)}${residual}`);
+      refreshWorkInfo();
+      if (mode !== "stale_only") triggerWorkOverviewRefresh();
     });
   }
 

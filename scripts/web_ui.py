@@ -20,7 +20,7 @@ import time
 import urllib.parse
 import webbrowser
 from collections import OrderedDict, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
 try:
@@ -340,7 +340,9 @@ class MediaState:
         self._disk_build_lock = threading.Lock()
         self._chat_build_lock = threading.Lock()
         self._progress_lock = threading.Lock()
-        self._warming = False
+        self._index_gen = 0
+        self._disk_gen = 0
+        self._warming_gen: int | None = None
 
         # Live indexing progress (read lock-free relative to build locks)
         self.index_progress: dict = {
@@ -366,6 +368,7 @@ class MediaState:
         self.all_files: list[dict] = []
         self.by_md5: dict[str, list[dict]] = defaultdict(list)
         self.disk_summary: dict = {}
+        self._disk_legacy_files: list[dict] = []
 
         # Snapshot / per-chat cache
         self.chat_ready = False
@@ -407,14 +410,15 @@ class MediaState:
         }
         self.storage_audit_cache: dict | None = None
 
-    def _detect_legacy_dirs(self) -> bool:
+    def _detect_legacy_dirs(self, legacy_root: Path | None = None) -> bool:
+        legacy_root = self.legacy_root if legacy_root is None else legacy_root
         try:
-            if is_reparse(self.legacy_root.lstat()):
+            if is_reparse(legacy_root.lstat()):
                 return False
         except OSError:
             return False
         for dname in LEGACY_FOLDER_MAP:
-            p = self.legacy_root / dname
+            p = legacy_root / dname
             try:
                 st = p.lstat()
                 if not is_reparse(st) and stat.S_ISDIR(st.st_mode):
@@ -423,7 +427,9 @@ class MediaState:
                 continue
         return False
 
-    def resolve_rel_path(self, rel: str, strict: bool = False) -> tuple[Path, Path, bool]:
+    def resolve_rel_path(
+        self, rel: str, strict: bool = False, *, ntqq: Path | None = None, legacy_root: Path | None = None,
+    ) -> tuple[Path, Path, bool]:
         """Resolve a logical media rel path to (full_path, allowed_root, is_legacy)."""
         if not rel or "\x00" in rel:
             raise ValueError("Invalid media path")
@@ -432,7 +438,7 @@ class MediaState:
             parts = Path(sub).parts
             if len(parts) < 2 or ".." in parts or parts[0] not in LEGACY_FOLDER_MAP:
                 raise ValueError(f"Illegal legacy path: {rel}")
-            root = self.legacy_root
+            root = self.legacy_root if legacy_root is None else legacy_root
             folder_root = (root / parts[0]).resolve()
             candidate = (root / sub).resolve(strict=strict)
             if not candidate.is_relative_to(folder_root):
@@ -441,7 +447,7 @@ class MediaState:
         parts = Path(rel).parts
         if len(parts) < 2 or ".." in parts or parts[0] not in ALL_FOLDERS:
             raise ValueError(f"Illegal nt_data path: {rel}")
-        root = (self.ntqq / "nt_data").resolve()
+        root = ((self.ntqq if ntqq is None else ntqq) / "nt_data").resolve()
         candidate = (root / rel).resolve(strict=strict)
         if not candidate.is_relative_to(root):
             raise ValueError(f"Path outside nt_data: {rel}")
@@ -449,13 +455,14 @@ class MediaState:
 
     def set_include_legacy(self, enabled: bool):
         with self.lock:
-            changed = (bool(enabled) != self.include_legacy)
-            self.include_legacy = bool(enabled)
-        if changed:
-            self.invalidate()
+            if bool(enabled) != self.include_legacy:
+                self.include_legacy = bool(enabled)
+                self.invalidate()
 
-    def _set_progress(self, **kwargs):
+    def _set_progress(self, *, generation: int | None = None, **kwargs):
         with self._progress_lock:
+            if generation is not None and generation != self._index_gen:
+                return
             self.index_progress.update(kwargs)
             started = self.index_progress.get("started_at") or 0.0
             if started > 0:
@@ -470,17 +477,19 @@ class MediaState:
             return out
 
     def start_warmup_async(self):
-        with self._progress_lock:
-            if self._warming or self.index_progress.get("phase") == "ready":
+        with self.lock, self._progress_lock:
+            generation = self._index_gen
+            if self._warming_gen == generation or self.index_progress.get("phase") == "ready":
                 return
-            self._warming = True
+            self._warming_gen = generation
             self.index_progress.update({
-                "phase": "disk",
-                "percent": 0.5,
-                "stage_label": "阶段 1/2 · 准备扫描本地媒体目录...",
+                "phase": "chat" if self.disk_ready else "disk",
+                "percent": 26.0 if self.disk_ready else 0.5,
+                "stage_label": ("阶段 2/2 · 准备读取解密聊天记录..." if self.disk_ready
+                                else "阶段 1/2 · 准备扫描本地媒体目录..."),
                 "detail": "",
-                "files_scanned": 0,
-                "bytes_scanned": 0,
+                "files_scanned": self.disk_summary.get("total_files", 0),
+                "bytes_scanned": self.disk_summary.get("total_bytes", 0),
                 "rows_scanned": 0,
                 "rows_total": 0,
                 "matched_md5s": 0,
@@ -491,52 +500,64 @@ class MediaState:
 
         def _worker():
             try:
-                self.get_overview()
+                self.ensure_chat_index(generation=generation)
             except Exception as exc:
-                self._set_progress(phase="error", error=str(exc), stage_label="索引构建失败")
+                self._set_progress(generation=generation, phase="error", error=str(exc), stage_label="索引构建失败")
             finally:
                 with self._progress_lock:
-                    self._warming = False
+                    if self._warming_gen == generation:
+                        self._warming_gen = None
 
         threading.Thread(target=_worker, daemon=True).start()
 
     def invalidate(self):
         with self.lock:
+            self._disk_gen += 1
             self.disk_ready = False
-            self.chat_ready = False
-            self.chat_snapshot_dir = None
-            self.chat_error = None
             self.all_files = []
             self.by_md5 = defaultdict(list)
             self.disk_summary = {}
+            self._disk_legacy_files = []
+            self.legacy_detected = self._detect_legacy_dirs()
+            self._clear_dedup_plan()
+            self.invalidate_chat_index()
+
+    def invalidate_chat_index(self):
+        with self.lock, self._progress_lock:
+            self._index_gen += 1
+            self.chat_ready = False
+            self.chat_snapshot_dir = None
+            self.chat_error = None
             self.md5_chats = defaultdict(set)
             self.chat_md5s = defaultdict(set)
+            self.group_meta = {}
+            self.friend_meta = {}
             self.orphan_files = []
-            self.legacy_unmatched_files = []
-            self.legacy_detected = self._detect_legacy_dirs()
+            self.legacy_unmatched_files = self._disk_legacy_files
             self.storage_audit_cache = None
-            self._clear_dedup_plan()
-        with self._progress_lock:
             self.index_progress.update({
                 "phase": "idle",
                 "percent": 0.0,
-                "stage_label": "准备重新扫描...",
+                "stage_label": "准备重新对齐聊天记录..." if self.disk_ready else "准备重新扫描...",
                 "detail": "",
-                "files_scanned": 0,
-                "bytes_scanned": 0,
+                "files_scanned": self.disk_summary.get("total_files", 0),
+                "bytes_scanned": self.disk_summary.get("total_bytes", 0),
                 "rows_scanned": 0,
                 "rows_total": 0,
                 "matched_md5s": 0,
                 "started_at": 0.0,
                 "elapsed_sec": 0.0,
+                "has_snapshot": False,
                 "error": None,
             })
 
-    def get_snapshot_info(self) -> dict:
-        snap_file = self.work / "snapshot.json"
+    def get_snapshot_info(self, args: argparse.Namespace | None = None) -> dict:
+        if args is None:
+            with self.lock:
+                args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
+        snap_file = args.work / "snapshot.json"
         if not snap_file.is_file():
             return {"has_snapshot": False, "snapshot_fresh": False, "snapshot_dir": None, "snapshot_error": None}
-        args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
         try:
             folder, manifest = snapshot(args, fresh=False)
         except Exception as exc:
@@ -546,7 +567,7 @@ class MediaState:
         try:
             # Check source mtimes/sizes without failing solely because QQ is running
             from plan_by_chat import sources
-            if sources(self.ntqq) != manifest["sources"]:
+            if sources(args.ntqq) != manifest["sources"]:
                 fresh = False
                 fresh_err = "QQ 数据库已更新，建议退出 QQ 后重新分析以获取最新快照。"
         except Exception as exc:
@@ -645,6 +666,7 @@ class MediaState:
             by_rel = {entry["rel"]: entry for entry in entries}
             self.orphan_files = [by_rel[e["rel"]] for e in self.orphan_files if e["rel"] in by_rel]
             self.legacy_unmatched_files = [by_rel[e["rel"]] for e in self.legacy_unmatched_files if e["rel"] in by_rel]
+            self._disk_legacy_files = [by_rel[e["rel"]] for e in self._disk_legacy_files if e["rel"] in by_rel]
             self.all_files = entries
             self.by_md5 = by_md5
             self.disk_summary = summary
@@ -658,21 +680,31 @@ class MediaState:
             )
             return True
 
-    def ensure_disk_index(self):
-        with self.lock:
-            if self.disk_ready:
-                return
+    def ensure_disk_index(self, *, generation: int | None = None):
+        while True:
+            with self.lock:
+                if self.disk_ready or (generation is not None and generation != self._index_gen):
+                    return
+            self._build_disk_index(generation)
+
+    def _build_disk_index(self, requested_generation: int | None):
         with self._disk_build_lock:
             with self.lock:
-                if self.disk_ready:
+                if self.disk_ready or (requested_generation is not None and requested_generation != self._index_gen):
                     return
-            has_snap = self.get_snapshot_info()["has_snapshot"]
+                disk_generation = self._disk_gen
+                generation = self._index_gen
+                args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
+                legacy_root = self.legacy_root
+                include_legacy = self.include_legacy
+            has_snap = self.get_snapshot_info(args)["has_snapshot"]
             disk_max_pct = 26.0 if has_snap else 98.0
             stage_prefix = "阶段 1/2" if has_snap else "扫描磁盘"
             with self._progress_lock:
-                if not self.index_progress.get("started_at"):
+                if generation == self._index_gen and not self.index_progress.get("started_at"):
                     self.index_progress["started_at"] = time.time()
             self._set_progress(
+                generation=generation,
                 phase="disk",
                 percent=1.0,
                 has_snapshot=has_snap,
@@ -683,13 +715,13 @@ class MediaState:
                 error=None,
             )
 
-            nt_data = self.ntqq / "nt_data"
-            legacy_detected = self._detect_legacy_dirs()
-            scan_legacy = bool(self.include_legacy and legacy_detected)
+            nt_data = args.ntqq / "nt_data"
+            legacy_detected = self._detect_legacy_dirs(legacy_root)
+            scan_legacy = bool(include_legacy and legacy_detected)
             all_files: list[dict] = []
             nt_data_str = str(nt_data)
             prefix_len = len(nt_data_str.rstrip("\\/")) + 1
-            legacy_root_str = str(self.legacy_root)
+            legacy_root_str = str(legacy_root)
             legacy_prefix_len = len(legacy_root_str.rstrip("\\/")) + 1
             scanned_files = 0
             scanned_bytes = 0
@@ -734,7 +766,7 @@ class MediaState:
             legacy_root_files: list[tuple[str, os.DirEntry]] = []
             if scan_legacy:
                 for ldir in LEGACY_FOLDER_MAP:
-                    lstart = self.legacy_root / ldir
+                    lstart = legacy_root / ldir
                     if not lstart.is_dir():
                         continue
                     try:
@@ -881,6 +913,7 @@ class MediaState:
                 base_pct = 1.0 + (disk_max_pct - 1.0) * (unit_done / total_units)
                 unit_done += 1
                 self._set_progress(
+                    generation=generation,
                     phase="disk",
                     percent=round(base_pct, 1),
                     stage_label=f"{stage_prefix} · 扫描本地媒体目录 ({u_label})",
@@ -917,6 +950,7 @@ class MediaState:
                                 _record_file(folder, entry.path, entry.name, cur_month, in_ori, in_thumb, st)
                                 if scanned_files % 1200 == 0:
                                     self._set_progress(
+                                        generation=generation,
                                         files_scanned=scanned_files,
                                         bytes_scanned=scanned_bytes,
                                         detail=f"已扫描 {scanned_files:,} 个文件 · {scanned_bytes / (1024**3):.2f} GB",
@@ -936,6 +970,7 @@ class MediaState:
                     base_pct = 1.0 + (disk_max_pct - 1.0) * (unit_done / total_units)
                     unit_done += 1
                     self._set_progress(
+                        generation=generation,
                         phase="disk",
                         percent=round(base_pct, 1),
                         stage_label=f"{stage_prefix} · 扫描老 QQ 媒体目录 ({u_label})",
@@ -964,6 +999,7 @@ class MediaState:
                                     _record_legacy_file(ldir, entry.path, entry.name, st)
                                     if scanned_files % 1200 == 0:
                                         self._set_progress(
+                                            generation=generation,
                                             files_scanned=scanned_files,
                                             bytes_scanned=scanned_bytes,
                                             detail=f"已扫描 {scanned_files:,} 个文件 · {scanned_bytes / (1024**3):.2f} GB",
@@ -982,7 +1018,7 @@ class MediaState:
                 by_inode: dict[tuple[int, int], list[dict]] = defaultdict(list)
                 for entry in entries:
                     try:
-                        full, _, _ = self.resolve_rel_path(entry["rel"])
+                        full, _, _ = self.resolve_rel_path(entry["rel"], ntqq=args.ntqq, legacy_root=legacy_root)
                         info = full.lstat()
                         if info.st_ino and info.st_size == entry["bytes"] and not is_reparse(info):
                             by_inode[info.st_dev, info.st_ino].append(entry)
@@ -994,51 +1030,82 @@ class MediaState:
                             entry["inode_key"] = f"{dev}:{ino}"
                             entry["is_hardlinked"] = True
 
-            by_md5, summary = self._summarize_disk_files(all_files, legacy_detected, self.include_legacy)
+            by_md5, summary = self._summarize_disk_files(all_files, legacy_detected, include_legacy)
             legacy_all_files = sorted(
                 (entry for entry in all_files if entry["source"] == "qq9"),
                 key=lambda entry: (-entry["bytes"], -entry["mtime"]),
             )
             total_files, total_bytes = summary["total_files"], summary["total_bytes"]
             with self.lock:
+                if disk_generation != self._disk_gen:
+                    return
                 self.all_files = all_files
                 self.by_md5 = by_md5
                 self.legacy_detected = legacy_detected
+                self._disk_legacy_files = legacy_all_files
                 self.legacy_unmatched_files = legacy_all_files
                 self.disk_summary = summary
                 self.disk_ready = True
                 self.disk_built_at = time.time()
+                if generation != self._index_gen:
+                    # Work-directory changes supersede chat progress, but the media totals still apply.
+                    self._set_progress(files_scanned=total_files, bytes_scanned=total_bytes)
+                    return
+                self._set_progress(
+                    generation=generation,
+                    phase="chat" if has_snap else "ready",
+                    percent=disk_max_pct if has_snap else 100.0,
+                    stage_label="阶段 2/2 · 准备读取解密聊天记录..." if has_snap else "本地磁盘媒体索引完成",
+                    detail=f"共 {total_files:,} 个文件 · {total_bytes / (1024**3):.2f} GB",
+                    files_scanned=total_files,
+                    bytes_scanned=total_bytes,
+                )
 
-            self._set_progress(
-                phase="chat" if has_snap else "ready",
-                percent=disk_max_pct if has_snap else 100.0,
-                stage_label="阶段 2/2 · 准备读取解密聊天记录..." if has_snap else "本地磁盘媒体索引完成",
-                detail=f"共 {total_files:,} 个文件 · {total_bytes / (1024**3):.2f} GB",
-                files_scanned=total_files,
-                bytes_scanned=total_bytes,
-            )
-
-    def ensure_chat_index(self):
-        self.ensure_disk_index()
-        with self._chat_build_lock:
-            snap_info = self.get_snapshot_info()
-            if not snap_info["has_snapshot"]:
-                with self.lock:
-                    self.chat_ready = False
-                    self.chat_snapshot_dir = None
-                self._set_progress(phase="ready", percent=100.0, has_snapshot=False, stage_label="本地磁盘媒体索引完成")
-                return
-
+    def ensure_chat_index(self, *, generation: int | None = None):
+        while True:
+            self.ensure_disk_index(generation=generation)
+            built_generation = self._build_chat_index(generation)
             with self.lock:
-                if self.chat_ready and self.chat_snapshot_dir == snap_info["snapshot_dir"]:
-                    self._set_progress(phase="ready", percent=100.0, stage_label="索引就绪")
+                if built_generation == self._index_gen or (generation is not None and generation != self._index_gen):
                     return
 
-            args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
+    def _build_chat_index(self, requested_generation: int | None) -> int | None:
+        with self._chat_build_lock:
+            with self.lock:
+                generation = self._index_gen
+                if requested_generation is not None and requested_generation != generation:
+                    return None
+                # A full invalidation may have occurred while we waited for the chat lock.
+                if not self.disk_ready:
+                    return None
+                args = argparse.Namespace(ntqq=self.ntqq, work=self.work)
+
+            snap_info = self.get_snapshot_info(args)
+            if not snap_info["has_snapshot"]:
+                with self.lock:
+                    if generation != self._index_gen:
+                        return generation
+                    self.chat_ready = False
+                    self.chat_snapshot_dir = None
+                    self.legacy_unmatched_files = self._disk_legacy_files
+                self._set_progress(
+                    generation=generation, phase="ready", percent=100.0, has_snapshot=False,
+                    stage_label="本地磁盘媒体索引完成",
+                )
+                return generation
+
+            with self.lock:
+                if generation != self._index_gen:
+                    return generation
+                if self.chat_ready and self.chat_snapshot_dir == snap_info["snapshot_dir"]:
+                    self._set_progress(generation=generation, phase="ready", percent=100.0, stage_label="索引就绪")
+                    return generation
+
+                by_md5, all_files = self.by_md5, self.all_files
+
             try:
                 folder, _ = snapshot(args, fresh=False)
-                with self.lock:
-                    index_keys = set(self.by_md5)
+                index_keys = set(by_md5)
                 index_raw16: dict[bytes, str] = {}
                 for _h in index_keys:
                     if len(_h) == 32:
@@ -1060,6 +1127,7 @@ class MediaState:
                 }
 
                 self._set_progress(
+                    generation=generation,
                     phase="chat",
                     percent=27.0,
                     has_snapshot=True,
@@ -1094,6 +1162,7 @@ class MediaState:
                     total_rows_safe = max(1, total_rows)
                     rows_done = 0
                     self._set_progress(
+                        generation=generation,
                         phase="chat",
                         percent=29.0,
                         stage_label="阶段 2/2 · 开始对齐群聊 / 好友媒体引用...",
@@ -1105,7 +1174,7 @@ class MediaState:
                     for name, kind, id_sql, _cnt in scan_plan:
                         friendly = table_labels.get(name, name)
                         cur_label = f"阶段 2/2 · 对齐聊天消息（{friendly}）"
-                        self._set_progress(stage_label=cur_label)
+                        self._set_progress(generation=generation, stage_label=cur_label)
                         for chat_id, payload in db.execute(f'SELECT {id_sql}, CAST("40800" AS BLOB) FROM {ident(name)}'):
                             rows_done += 1
                             if payload:
@@ -1131,6 +1200,7 @@ class MediaState:
                             if rows_done % 12000 == 0:
                                 pct = 29.0 + 67.0 * (rows_done / total_rows_safe)
                                 self._set_progress(
+                                    generation=generation,
                                     percent=round(min(96.0, pct), 1),
                                     stage_label=cur_label,
                                     rows_scanned=rows_done,
@@ -1140,6 +1210,7 @@ class MediaState:
                                 )
 
                 self._set_progress(
+                    generation=generation,
                     percent=97.5,
                     stage_label="阶段 2/2 · 汇总群名、好友备注与孤儿统计...",
                     rows_scanned=rows_done,
@@ -1151,19 +1222,21 @@ class MediaState:
                 g_names = {str(k): v for k, v in group_names(folder / "group_info.plain.db").items()}
                 f_names = friend_names(folder / "profile_info.plain.db")
 
+                orphans = [
+                    f for f in all_files
+                    if f.get("source", "nt") == "nt" and f["md5"] and f["md5"] not in referenced_md5s
+                ]
+                orphans.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+
+                legacy_unmatched = [
+                    f for f in all_files
+                    if f.get("source") == "qq9" and (not f["md5"] or f["md5"] not in referenced_md5s)
+                ]
+                legacy_unmatched.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
+
                 with self.lock:
-                    orphans = [
-                        f for f in self.all_files
-                        if f.get("source", "nt") == "nt" and f["md5"] and f["md5"] not in referenced_md5s
-                    ]
-                    orphans.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
-
-                    legacy_unmatched = [
-                        f for f in self.all_files
-                        if f.get("source") == "qq9" and (not f["md5"] or f["md5"] not in referenced_md5s)
-                    ]
-                    legacy_unmatched.sort(key=lambda x: (-x["bytes"], -x["mtime"]))
-
+                    if generation != self._index_gen:
+                        return generation
                     self.md5_chats = md5_chats
                     self.chat_md5s = chat_md5s
                     self.group_meta = g_names
@@ -1175,6 +1248,7 @@ class MediaState:
                     self.chat_error = None
 
                 self._set_progress(
+                    generation=generation,
                     phase="ready",
                     percent=100.0,
                     stage_label="索引构建完成",
@@ -1182,17 +1256,21 @@ class MediaState:
                 )
             except Exception as exc:
                 with self.lock:
+                    if generation != self._index_gen:
+                        return generation
                     self.chat_ready = False
                     self.chat_error = str(exc)
+                    self.legacy_unmatched_files = self._disk_legacy_files
                 self._set_progress(
+                    generation=generation,
                     phase="ready",
                     percent=100.0,
                     stage_label="本地磁盘索引完成（聊天库未对齐）",
                     error=str(exc),
                 )
+            return generation
 
     def get_overview(self) -> dict:
-        self.ensure_disk_index()
         self.ensure_chat_index()
         snap_info = self.get_snapshot_info()
         with self.lock:
@@ -3382,29 +3460,65 @@ class MediaState:
         if self.dedup_job.get("phase") in ("scanning", "applying"):
             raise ValueError("无损去重正在运行，请等待完成后再操作工作目录。")
 
+    @contextmanager
+    def _lock_chat_for_work_change(self):
+        if not self._chat_build_lock.acquire(timeout=0.5):
+            raise ValueError("后台正在对齐聊天数据库，请稍等片刻后重试。")
+        try:
+            yield
+        finally:
+            self._chat_build_lock.release()
+
+    def _prepare_work_config(self, target: Path) -> dict:
+        target.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryFile(dir=target):
+            pass
+        cfg = self._load_user_config()
+        accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
+        accounts[str(self.ntqq)] = {"work": str(target)}
+        cfg.update(ntqq=str(self.ntqq), work=str(target), accounts=accounts, work_dir_confirmed=True)
+        cfg.setdefault("sqlcipher", str(self.sqlcipher))
+        return cfg
+
+    def _with_work_info(self, result: dict, work: Path) -> dict:
+        result["work"] = str(work)
+        try:
+            result["work_info"] = self.get_work_info()
+        except OSError:
+            result["work_info"] = None
+        return result
+
     def set_work_dir(self, path_str: str, migrate: bool = True) -> dict:
         raw = path_str.strip()
         if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ('"', "'"):
             raw = raw[1:-1]
-        with self._disk_build_lock, self._chat_build_lock, self.lock, self._dedup_lock:
-            self._check_work_idle()
-            target = self._validate_work_dir(Path(raw))
-            old_work = self.work.resolve()
-            changed = old_work != target
-            if changed and (target.is_relative_to(old_work) or old_work.is_relative_to(target)):
-                raise ValueError("新旧工作目录不能互相包含。")
-            target.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryFile(dir=target):
-                pass
+        target = self._validate_work_dir(Path(raw))
+        with self.lock, self._dedup_lock:
+            same_work = self.work.resolve() == target
+            if same_work:
+                self._check_work_idle()
+                target = self._validate_work_dir(target)
+                self._save_user_config(self._prepare_work_config(target))
 
-            cfg = self._load_user_config()
-            accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
-            accounts[str(self.ntqq)] = {"work": str(target)}
-            cfg.update(ntqq=str(self.ntqq), work=str(target), accounts=accounts, work_dir_confirmed=True)
-            cfg.setdefault("sqlcipher", str(self.sqlcipher))
+        result = {"ok": True, "changed": False, "migrated_bytes": 0, "failed_items": []}
+        if not same_work:
+            result = self._change_work_dir(target, migrate, result)
+        return self._with_work_info(result, target)
+
+    def _change_work_dir(self, target: Path, migrate: bool, result: dict) -> dict:
+        with self._lock_chat_for_work_change(), self.lock, self._dedup_lock:
+            self._check_work_idle()
+            target = self._validate_work_dir(target)
+            old_work = self.work.resolve()
+            if old_work == target:
+                self._save_user_config(self._prepare_work_config(target))
+                return result
+            if target.is_relative_to(old_work) or old_work.is_relative_to(target):
+                raise ValueError("新旧工作目录不能互相包含。")
+            cfg = self._prepare_work_config(target)
 
             entries = []
-            if changed and migrate:
+            if migrate:
                 for src, info in _work_entries(old_work):
                     name = src.name.lower()
                     if stat.S_ISDIR(info.st_mode) and name.startswith("snapshot-"):
@@ -3475,26 +3589,20 @@ class MediaState:
                 except OSError:
                     failed_items.append(src.name)
 
-            if changed:
-                self.work = target
-                self.invalidate()
-                self.dedup_plan = None
-                self.dedup_job.update({"phase": "idle", "percent": 0.0, "summary": None,
-                                       "sample_groups": [], "plan_digest": "", "result": None, "error": None})
-
-            return {
-                "ok": True,
-                "changed": changed,
-                "migrated_bytes": sum(size for _, _, size in entries),
-                "failed_items": failed_items,
-                "work_info": self.get_work_info(),
-            }
+            self.work = target
+            self.invalidate_chat_index()
+            self.dedup_plan = None
+            self.dedup_job.update({"phase": "idle", "percent": 0.0, "summary": None,
+                                   "sample_groups": [], "plan_digest": "", "result": None, "error": None})
+            result.update(changed=True, migrated_bytes=sum(size for _, _, size in entries), failed_items=failed_items)
+            return result
 
     def clean_work_dir(self, mode: str = "snapshots") -> dict:
         if mode not in ("stale_only", "snapshots", "all"):
             raise ValueError("无效的清理模式。")
 
-        with self._disk_build_lock, self._chat_build_lock, self.lock, self._dedup_lock:
+        chat_lock = nullcontext() if mode == "stale_only" else self._lock_chat_for_work_change()
+        with chat_lock, self.lock, self._dedup_lock:
             self._check_work_idle()
             cur_work = self._validate_work_dir(self.work)
             active_snap_name = _snapshot_name(cur_work)
@@ -3525,26 +3633,17 @@ class MediaState:
                         cleared_active_snapshot = True
 
             if mode != "stale_only":
-                self.chat_ready = False
-                self.chat_snapshot_dir = None
-                self.chat_error = None
-                self.md5_chats = defaultdict(set)
-                self.chat_md5s = defaultdict(set)
-                self.group_meta = {}
-                self.friend_meta = {}
-                self.orphan_files = []
-                self.legacy_unmatched_files = []
-                self.storage_audit_cache = None
+                self.invalidate_chat_index()
 
-            return {
+            result = {
                 "ok": True,
                 "mode": mode,
                 "freed_bytes": freed_bytes,
                 "removed_items": removed_items,
                 "failed_items": failed_items,
                 "cleared_active_snapshot": cleared_active_snapshot,
-                "work_info": self.get_work_info(),
             }
+        return self._with_work_info(result, cur_work)
 
     def open_work_dir(self) -> dict:
         cur_work = self.work.resolve()
@@ -3628,52 +3727,48 @@ class MediaState:
             raise ValueError(f"目录无效（未找到 nt_data 子目录）：{cand}")
         cand = cand.resolve()
 
-        with self.lock:
+        with self.lock, self._dedup_lock:
             if self.analyze_job.get("running"):
                 raise ValueError("当前有数据库解密分析任务正在运行，请等待完成后再切换账号。")
-        with self._dedup_lock:
             if self.dedup_job.get("phase") in ("scanning", "applying"):
                 raise ValueError("当前有无损去重任务正在运行，请等待完成后再切换账号。")
 
-        cfg = self._load_user_config()
-        saved_accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
-        # Remember current account's work directory before switching
-        saved_accounts[str(self.ntqq)] = {"work": str(self.work)}
+            cfg = self._load_user_config()
+            saved_accounts = cfg.get("accounts") if isinstance(cfg.get("accounts"), dict) else {}
+            # Remember current account's work directory before switching
+            saved_accounts[str(self.ntqq)] = {"work": str(self.work)}
 
-        cand_str = str(cand)
-        cand_lower = cand_str.lower()
-        target_work: Path | None = None
-        for sk, sval in saved_accounts.items():
-            if str(sk).lower() == cand_lower and isinstance(sval, dict) and sval.get("work"):
-                target_work = Path(sval["work"])
-                break
-        if target_work is None:
-            # Also check repo local.config.json if it matches the target account
-            for lc in (APP_DIR / "local.config.json", APP_DIR.parent / "local.config.json"):
-                if lc.is_file():
-                    try:
-                        ldata = json.loads(lc.read_text(encoding="utf-8-sig"))
-                        if ldata.get("ntqq") and str(Path(ldata["ntqq"]).resolve()).lower() == cand_lower and ldata.get("work"):
-                            target_work = Path(ldata["work"])
-                            break
-                    except Exception:
-                        pass
-        if target_work is None:
-            target_work = _user_app_data_dir() / "work" / _account_work_key(cand)
+            cand_str = str(cand)
+            cand_lower = cand_str.lower()
+            target_work: Path | None = None
+            for sk, sval in saved_accounts.items():
+                if str(sk).lower() == cand_lower and isinstance(sval, dict) and sval.get("work"):
+                    target_work = Path(sval["work"])
+                    break
+            if target_work is None:
+                # Also check repo local.config.json if it matches the target account
+                for lc in (APP_DIR / "local.config.json", APP_DIR.parent / "local.config.json"):
+                    if lc.is_file():
+                        try:
+                            ldata = json.loads(lc.read_text(encoding="utf-8-sig"))
+                            if ldata.get("ntqq") and str(Path(ldata["ntqq"]).resolve()).lower() == cand_lower and ldata.get("work"):
+                                target_work = Path(ldata["work"])
+                                break
+                        except Exception:
+                            pass
+            if target_work is None:
+                target_work = _user_app_data_dir() / "work" / _account_work_key(cand)
 
-        target_work = target_work.resolve()
-        saved_accounts[cand_str] = {"work": str(target_work)}
-        cfg["ntqq"] = cand_str
-        cfg["work"] = str(target_work)
-        cfg["accounts"] = saved_accounts
-        self._save_user_config(cfg)
+            target_work = target_work.resolve()
+            saved_accounts[cand_str] = {"work": str(target_work)}
+            cfg["ntqq"] = cand_str
+            cfg["work"] = str(target_work)
+            cfg["accounts"] = saved_accounts
+            self._save_user_config(cfg)
 
-        with self.lock:
             self.ntqq = cand
             self.legacy_root = cand.parent.resolve()
             self.work = target_work
-            self.legacy_detected = self._detect_legacy_dirs()
-        with self._dedup_lock:
             self.dedup_plan = None
             self.dedup_job.update({
                 "phase": "idle",
@@ -3686,7 +3781,7 @@ class MediaState:
                 "plan_digest": "",
                 "result": None,
             })
-        self.invalidate()
+            self.invalidate()
         return {
             "ok": True,
             "account": cand.parent.name or cand.name,
